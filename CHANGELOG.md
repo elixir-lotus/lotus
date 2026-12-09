@@ -709,14 +709,15 @@
 
 ### Fixed
 
-- **A statement's search path ends with its run.** Lotus sets a query's
-  `search_path` with `SET LOCAL`, which lasts until the outermost
-  transaction ends. A run inside the caller's own transaction (a host's
-  `Repo.transaction`, or every test under the Ecto sandbox) left it set, so
-  what ran next in that transaction, Lotus Pro's own lookups included,
-  resolved names in the query's schemas ("relation `lotus_pro_workspaces`
-  does not exist"). PostgreSQL now puts the caller's search path back after
-  the statement, its plan and its preflight.
+- **A run inside the caller's transaction leaves it as it found it.**
+  Lotus sets a query's read-only mode, statement timeout and search path
+  with `SET LOCAL`, which lasts until the outermost transaction ends, and
+  Ecto opens no savepoint for a nested transaction. A run inside a host's
+  own `Repo.transaction` left all three set, so what the host ran next was
+  read-only, under the query's timeout, and resolved names in the query's
+  schemas. PostgreSQL now runs the statement, its plan and its preflight in
+  a savepoint there: a read-only run rolls back to it, and a run that writes
+  sets the timeout and search path back.
 
 - **An optional block inside a JSON array is a block again.** Since the
   tokenizer's rewrite (#385), `[[` opened a block only where no single `[`

@@ -24,6 +24,7 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   alias Lotus.SQL.SortInjector
 
   @default_statement_timeout_ms 5_000
+  @savepoint "lotus_run"
   @read_only_result :lotus_read_only_result
 
   @impl true
@@ -45,14 +46,19 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     # changed in the session (a `set_config(..., false)`, a cursor, a LISTEN)
     # is undone before the connection goes back to the pool. Only the
     # outermost transaction can: rolling back a nested one fails the outer.
-    roll_back? = read_only? and not repo.in_transaction?()
+    nested? = repo.in_transaction?()
+    roll_back? = read_only? and not nested?
 
     repo.transaction(
       fn ->
-        if read_only?, do: repo.query!("SET LOCAL transaction_read_only = on")
-        repo.query!("SET LOCAL statement_timeout = #{stmt_ms}")
+        result =
+          scoped(repo, nested?, read_only?, fn ->
+            if read_only?, do: repo.query!("SET LOCAL transaction_read_only = on")
+            repo.query!("SET LOCAL statement_timeout = #{stmt_ms}")
+            if search_path, do: set_search_path(repo, search_path)
+            fun.()
+          end)
 
-        result = with_search_path(repo, search_path, fun)
         if roll_back?, do: repo.rollback({@read_only_result, result}), else: result
       end,
       timeout: timeout
@@ -65,33 +71,53 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     e -> {:error, Exception.message(e)}
   end
 
-  # Runs `fun` with the search path set for the transaction, and puts the
-  # caller's back afterwards. `SET LOCAL` lasts until the outermost
-  # transaction ends: when the caller is already in one (a host's
-  # `Repo.transaction`, or the Ecto sandbox in its tests, which
-  # `in_transaction?/0` does not see) the rest of it, and Lotus Pro's own
-  # lookups after the run, would otherwise resolve names in the statement's
-  # schemas.
-  defp with_search_path(_repo, nil, fun), do: fun.()
+  # `SET LOCAL` lasts until the outermost transaction ends, and Ecto opens no
+  # savepoint for a nested `transaction`. So when the caller is already in a
+  # transaction (a host's `Repo.transaction`), a run's read-only mode,
+  # statement timeout and search path would hold for the rest of the
+  # caller's. A savepoint around the run puts them back: a read-only run rolls
+  # back to it, which also undoes whatever else the statement changed; a run
+  # that writes keeps its changes and sets the timeout and search path back.
+  defp scoped(_repo, false = _nested?, _read_only?, fun), do: fun.()
 
-  defp with_search_path(repo, search_path, fun) do
-    Identifier.validate_search_path!(search_path)
-    %{rows: [[previous]]} = repo.query!("SELECT current_setting('search_path')")
-    repo.query!("SET LOCAL search_path = #{search_path}")
+  defp scoped(repo, true, read_only?, fun) do
+    %{rows: [[path, timeout]]} =
+      repo.query!("SELECT current_setting('search_path'), current_setting('statement_timeout')")
+
+    repo.query!("SAVEPOINT #{@savepoint}")
 
     try do
-      fun.()
-    after
-      restore_search_path(repo, previous)
+      result = fun.()
+      leave_savepoint(repo, read_only?, path, timeout)
+      result
+    catch
+      kind, reason ->
+        roll_back_to_savepoint(repo)
+        :erlang.raise(kind, reason, __STACKTRACE__)
     end
   end
 
-  # The transaction may have failed by now, and then there is nothing to put
-  # back: its rollback ends the setting.
-  defp restore_search_path(repo, previous) do
-    repo.query("SELECT set_config('search_path', $1, true)", [previous])
-  rescue
-    _ -> :ok
+  defp leave_savepoint(repo, true = _read_only?, _path, _timeout),
+    do: roll_back_to_savepoint(repo)
+
+  defp leave_savepoint(repo, false, path, timeout) do
+    case repo.query("RELEASE SAVEPOINT #{@savepoint}") do
+      {:ok, _} ->
+        repo.query!(
+          "SELECT set_config('search_path', $1, true), set_config('statement_timeout', $2, true)",
+          [path, timeout]
+        )
+
+      # A statement failed and aborted the transaction: rolling back to the
+      # savepoint ends that, and the settings with it.
+      {:error, _} ->
+        roll_back_to_savepoint(repo)
+    end
+  end
+
+  defp roll_back_to_savepoint(repo) do
+    repo.query("ROLLBACK TO SAVEPOINT #{@savepoint}")
+    repo.query("RELEASE SAVEPOINT #{@savepoint}")
   end
 
   # Interpolated into `SET LOCAL`, so only a non-negative integer.
@@ -440,11 +466,15 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   def query_plan(repo, %Statement{body: sql, params: params}, opts) do
     explain_sql = "EXPLAIN (FORMAT JSON) " <> sql
     search_path = Keyword.get(opts, :search_path)
+    nested? = repo.in_transaction?()
 
     result =
       repo.transaction(fn ->
-        repo.query!("SET LOCAL transaction_read_only = on")
-        with_search_path(repo, search_path, fn -> repo.query(explain_sql, params) end)
+        scoped(repo, nested?, true, fn ->
+          repo.query!("SET LOCAL transaction_read_only = on")
+          if search_path, do: set_search_path(repo, search_path)
+          repo.query(explain_sql, params)
+        end)
       end)
       |> case do
         {:ok, query_result} -> query_result
@@ -531,12 +561,14 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   defp statement_relations(repo, %Statement{body: sql, params: params, meta: meta}) do
     search_path = Map.get(meta, :search_path)
     explain = "EXPLAIN (VERBOSE, FORMAT JSON) " <> sql
+    nested? = repo.in_transaction?()
 
     result =
       repo.transaction(fn ->
-        repo.query!("SET LOCAL transaction_read_only = on")
+        scoped(repo, nested?, true, fn ->
+          repo.query!("SET LOCAL transaction_read_only = on")
+          if search_path, do: set_search_path(repo, search_path)
 
-        with_search_path(repo, search_path, fn ->
           case repo.query(explain, params) do
             {:ok, %{rows: [[json]]}} ->
               try do

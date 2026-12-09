@@ -188,19 +188,45 @@ defmodule Lotus.Source.Adapters.EctoTest do
       assert result.columns == ["num"]
     end
 
-    # The sandbox runs each test in a transaction, as a host that calls Lotus
-    # inside its own `Repo.transaction` does: the statement's search path
-    # must not outlive the run there.
-    test "puts back the caller's search_path when it runs in the caller's transaction" do
+    # Ecto opens no savepoint for a nested transaction, so a run inside the
+    # host's own `Repo.transaction` must put back what it set there.
+    test "leaves the caller's transaction as it found it" do
       adapter = EctoAdapter.wrap("main", Repo)
-      %{rows: [[before]]} = Repo.query!("SELECT current_setting('search_path')")
+      settings = "SELECT current_setting('search_path'), current_setting('statement_timeout')"
 
-      assert {:ok, %{rows: [["pg_catalog"]]}} =
-               Adapter.execute_query(adapter, "SELECT current_schemas(false)[1]", [],
-                 search_path: "pg_catalog"
-               )
+      Repo.transaction(fn ->
+        %{rows: [before]} = Repo.query!(settings)
 
-      assert %{rows: [[^before]]} = Repo.query!("SELECT current_setting('search_path')")
+        assert {:ok, %{rows: [["pg_catalog"]]}} =
+                 Adapter.execute_query(adapter, "SELECT current_setting('search_path')", [],
+                   search_path: "pg_catalog",
+                   statement_timeout_ms: 1234
+                 )
+
+        assert %{rows: [^before]} = Repo.query!(settings)
+        assert %{rows: [["off"]]} = Repo.query!("SELECT current_setting('transaction_read_only')")
+        assert {:ok, _} = Repo.query("CREATE TEMP TABLE lotus_after_run (id int)")
+      end)
+    end
+
+    test "a write in the caller's transaction keeps its changes and puts the settings back" do
+      adapter = EctoAdapter.wrap("main", Repo)
+      settings = "SELECT current_setting('search_path'), current_setting('statement_timeout')"
+
+      Repo.transaction(fn ->
+        Repo.query!("CREATE TEMP TABLE lotus_written (id int)")
+        %{rows: [before]} = Repo.query!(settings)
+
+        assert {:ok, _} =
+                 Adapter.execute_query(adapter, "INSERT INTO lotus_written VALUES (1)", [],
+                   read_only: false,
+                   search_path: "pg_catalog, pg_temp",
+                   statement_timeout_ms: 1234
+                 )
+
+        assert %{rows: [^before]} = Repo.query!(settings)
+        assert %{rows: [[1]]} = Repo.query!("SELECT count(*) FROM lotus_written")
+      end)
     end
   end
 
