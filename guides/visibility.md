@@ -524,6 +524,8 @@ Lotus denies its own and the engine's internals regardless of your rules.
 - Lotus Pro's tables, in any schema: every `lotus_pro_` table
   (`~r/^lotus_pro_/`), and `lotus_access_policies` from before Pro 1.0: they
   hold members, audit events, data rules and public link tokens
+- the bookkeeping tables of phoenix_mountable, which Lotus Pro installs
+  with, in any schema (`~r/^phoenix_mountable_/`)
 - the OAuth tables of Sake, which `Lotus.MCP` signs in with, in any
   schema (`~r/^sake_oauth_/`): they hold token and code hashes
 - `sake_tasks`, in any schema: Sake keeps the results of MCP tasks there,

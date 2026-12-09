@@ -724,7 +724,9 @@
   tables Pro 1.0 added (`lotus_pro_members`, `lotus_pro_audit_events`,
   `lotus_pro_public_links`, `lotus_pro_data_rules` and the rest) showed in
   the schema browser and could be queried. Every `lotus_pro_` table is now
-  denied, in any schema.
+  denied, in any schema, and so are the bookkeeping tables of
+  phoenix_mountable (`phoenix_mountable_schema`,
+  `phoenix_mountable_backfills`), which Lotus Pro installs with.
 
 - **A bare regex in `table_visibility` matches the table in every schema.**
   The guide and `Lotus.Visibility` show `deny: [~r/^audit_/]`, but the
