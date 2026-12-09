@@ -48,13 +48,15 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     # is undone before the connection goes back to the pool. Only the
     # outermost transaction can: rolling back a nested one fails the outer.
     roll_back? = read_only? and not repo.in_transaction?()
-    callers? = Transactions.callers?(repo)
+    # A write commits, so outside a transaction Ecto reports (in the Ecto
+    # sandbox, a savepoint) it too puts the settings back.
+    scoped? = Transactions.callers?(repo) or (not read_only? and not Transactions.owned?(repo))
 
     repo.transaction(
       fn ->
         result =
           Transactions.own(repo, fn ->
-            scoped(repo, callers?, read_only?, fn ->
+            scoped(repo, scoped?, read_only?, fn ->
               run_with_settings(repo, fun, read_only?, stmt_ms, search_path)
             end)
           end)
@@ -126,6 +128,31 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   defp roll_back_to_savepoint(repo) do
     repo.query("ROLLBACK TO SAVEPOINT #{@savepoint}")
     repo.query("RELEASE SAVEPOINT #{@savepoint}")
+  end
+
+  # A read-only look (a plan, the relations a statement reads) in its own
+  # transaction, which rolls back rather than commits when Ecto reports no
+  # transaction around it. In the Ecto sandbox that transaction is a
+  # savepoint, and committing it would keep its `SET LOCAL` for the rest of
+  # the test.
+  defp read_only_transaction(repo, search_path, fun) do
+    roll_back? = not repo.in_transaction?()
+    callers? = Transactions.callers?(repo)
+
+    repo.transaction(fn ->
+      result =
+        scoped(repo, callers?, true, fn ->
+          repo.query!("SET LOCAL transaction_read_only = on")
+          if search_path, do: set_search_path(repo, search_path)
+          fun.()
+        end)
+
+      if roll_back?, do: repo.rollback({@read_only_result, result}), else: result
+    end)
+    |> case do
+      {:error, {@read_only_result, result}} -> {:ok, result}
+      other -> other
+    end
   end
 
   # Interpolated into `SET LOCAL`, so only a non-negative integer.
@@ -474,16 +501,9 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   def query_plan(repo, %Statement{body: sql, params: params}, opts) do
     explain_sql = "EXPLAIN (FORMAT JSON) " <> sql
     search_path = Keyword.get(opts, :search_path)
-    callers? = Transactions.callers?(repo)
 
     result =
-      repo.transaction(fn ->
-        scoped(repo, callers?, true, fn ->
-          repo.query!("SET LOCAL transaction_read_only = on")
-          if search_path, do: set_search_path(repo, search_path)
-          repo.query(explain_sql, params)
-        end)
-      end)
+      read_only_transaction(repo, search_path, fn -> repo.query(explain_sql, params) end)
       |> case do
         {:ok, query_result} -> query_result
         {:error, err} -> {:error, err}
@@ -569,34 +589,28 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   defp statement_relations(repo, %Statement{body: sql, params: params, meta: meta}) do
     search_path = Map.get(meta, :search_path)
     explain = "EXPLAIN (VERBOSE, FORMAT JSON) " <> sql
-    callers? = Transactions.callers?(repo)
 
     result =
-      repo.transaction(fn ->
-        scoped(repo, callers?, true, fn ->
-          repo.query!("SET LOCAL transaction_read_only = on")
-          if search_path, do: set_search_path(repo, search_path)
+      read_only_transaction(repo, search_path, fn ->
+        case repo.query(explain, params) do
+          {:ok, %{rows: [[json]]}} ->
+            try do
+              json
+              |> parse_explain_plan()
+              |> collect_relations(MapSet.new())
+              |> then(&Enum.into(named_relations(repo, sql), &1))
+              |> then(&Enum.into(partitioned_ancestors(repo, &1), &1))
+            rescue
+              # An EXPLAIN plan with an unexpected shape should fail preflight
+              # cleanly, not crash the whole caller. Known cases: missing
+              # "Plan" key, unusual list wrappers, older/newer server JSON
+              # schemas.
+              e -> repo.rollback("Failed to parse EXPLAIN plan: #{Exception.message(e)}")
+            end
 
-          case repo.query(explain, params) do
-            {:ok, %{rows: [[json]]}} ->
-              try do
-                json
-                |> parse_explain_plan()
-                |> collect_relations(MapSet.new())
-                |> then(&Enum.into(named_relations(repo, sql), &1))
-                |> then(&Enum.into(partitioned_ancestors(repo, &1), &1))
-              rescue
-                # An EXPLAIN plan with an unexpected shape should fail preflight
-                # cleanly, not crash the whole caller. Known cases: missing
-                # "Plan" key, unusual list wrappers, older/newer server JSON
-                # schemas.
-                e -> repo.rollback("Failed to parse EXPLAIN plan: #{Exception.message(e)}")
-              end
-
-            {:error, err} ->
-              repo.rollback(format_error(err))
-          end
-        end)
+          {:error, err} ->
+            repo.rollback(format_error(err))
+        end
       end)
 
     case result do
