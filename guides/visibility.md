@@ -127,6 +127,7 @@ Table rules take several shapes:
 - `{~r/schema_pattern/, "table"}` — table in every matching schema
 - `{nil, "table"}` — table in a source with no namespace (SQLite)
 - `"table"` — table name in any schema (global rule)
+- `~r/pattern/` — table pattern in any schema (global rule)
 
 ```elixir
 allow: [

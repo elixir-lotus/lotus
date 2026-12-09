@@ -56,6 +56,23 @@ defmodule Lotus.Visibility.MatcherTest do
       assert Visibility.allowed_relation?(matcher, {"public", "users"})
     end
 
+    test "a bare regex in a deny rule matches tables in every schema" do
+      matcher = Visibility.compile(%{table: [deny: ["api_keys", ~r/^audit_/]]})
+
+      refute Visibility.allowed_relation?(matcher, {"public", "audit_log"})
+      refute Visibility.allowed_relation?(matcher, {"reporting", "audit_events"})
+      refute Visibility.allowed_relation?(matcher, {nil, "audit_log"})
+      assert Visibility.allowed_relation?(matcher, {"public", "users"})
+    end
+
+    test "a bare regex in an allow rule allows tables in every schema" do
+      matcher = Visibility.compile(%{table: [allow: [~r/^dim_/]]})
+
+      assert Visibility.allowed_relation?(matcher, {"public", "dim_dates"})
+      assert Visibility.allowed_relation?(matcher, {"analytics", "dim_users"})
+      refute Visibility.allowed_relation?(matcher, {"public", "users"})
+    end
+
     test "a nil schema rule matches only relations without a schema" do
       matcher = Visibility.compile(%{table: [deny: [{nil, "private"}]]})
 

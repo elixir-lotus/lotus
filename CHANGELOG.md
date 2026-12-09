@@ -719,6 +719,11 @@
   a savepoint there: a read-only run rolls back to it, and a run that writes
   sets the timeout and search path back.
 
+- **A bare regex in `table_visibility` matches the table in every schema.**
+  The guide and `Lotus.Visibility` show `deny: [~r/^audit_/]`, but the
+  matcher dropped a regex that was not in a `{schema, table}` tuple, so the
+  rule hid nothing. It now matches like a bare table name.
+
 - **An optional block inside a JSON array is a block again.** Since the
   tokenizer's rewrite (#385), `[[` opened a block only where no single `[`
   was open, so in an Elasticsearch request
