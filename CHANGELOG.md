@@ -719,6 +719,13 @@
   a savepoint there: a read-only run rolls back to it, and a run that writes
   sets the timeout and search path back.
 
+- **Lotus Pro 1.0's tables are hidden, as Pro 0.1's were.** The built-in
+  denies named `lotus_access_policies` and `lotus_pro_migrations`, so the
+  tables Pro 1.0 added (`lotus_pro_members`, `lotus_pro_audit_events`,
+  `lotus_pro_public_links`, `lotus_pro_data_rules` and the rest) showed in
+  the schema browser and could be queried. Every `lotus_pro_` table is now
+  denied, in any schema.
+
 - **A bare regex in `table_visibility` matches the table in every schema.**
   The guide and `Lotus.Visibility` show `deny: [~r/^audit_/]`, but the
   matcher dropped a regex that was not in a `{schema, table}` tuple, so the

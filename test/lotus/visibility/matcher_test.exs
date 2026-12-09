@@ -24,6 +24,9 @@ defmodule Lotus.Visibility.MatcherTest do
       matcher = Visibility.compile(%{})
 
       refute Visibility.allowed_relation?(matcher, {"public", "lotus_access_policies"})
+      refute Visibility.allowed_relation?(matcher, {"public", "lotus_pro_members"})
+      refute Visibility.allowed_relation?(matcher, {"public", "lotus_pro_public_links"})
+      refute Visibility.allowed_relation?(matcher, {nil, "lotus_pro_audit_events"})
       refute Visibility.allowed_relation?(matcher, {nil, "sake_oauth_tokens"})
       refute Visibility.allowed_relation?(matcher, {nil, "sake_tasks"})
       assert Visibility.allowed_relation?(matcher, {"public", "lotus_sub"})

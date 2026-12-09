@@ -25,7 +25,12 @@ defmodule Lotus.VisibilityTest do
     end
 
     test "denies the tables of Lotus Pro" do
-      for table <- ["lotus_access_policies", "lotus_pro_migrations"] do
+      for table <- [
+            "lotus_access_policies",
+            "lotus_pro_migrations",
+            "lotus_pro_members",
+            "lotus_pro_public_links"
+          ] do
         refute Visibility.allowed_relation?("postgres", {"public", table})
         refute Visibility.allowed_relation?("sqlite", {nil, table})
         refute Visibility.allowed_relation?("mysql", {nil, table})
