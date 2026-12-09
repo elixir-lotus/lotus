@@ -364,6 +364,13 @@
 
 ### Added
 
+- **The MCP chart tools take every chart type Lotus Web draws**:
+  `timeline` (`x2_field`, each bar's end), `candlestick` (`open_field`,
+  `high_field`, `low_field`, `close_field`), `boxplot`, `treemap`,
+  `radar`, `radial_bar` (`max_value`, a full ring), and `map` and
+  `bubble_map` (`map`: `world` or `us-states`). A timeline and a
+  candlestick are refused without the fields they need.
+
 - **A tool loop told of each round** — `Lotus.AI.Tool.run/4` takes `:on_round`, called after each round's response with the usage so far and the tools called; returning `:halt` stops the loop there, so a caller (Lotus Pro's AI data agent) holds a request to a budget of tokens or rounds. `Lotus.AI.credentials/0` gives such a caller the model and API key the AI features use
 - **Schedules run what an extension registers** — beside saved queries and dashboards, a schedule may run a target an extension registers by name (`config :lotus, scheduler: [targets: %{...}]`, `Lotus.Schedules.Target`), such as Lotus Pro's workflows: `target_type` and `target_id` on `lotus_schedules` (v7), validated with the schedule, run by the scheduler with the run's actor, and its results delivered or read by an alert as a query's are; an alert's message names it ("the workflow returned 4 rows"). `Lotus.Schedules.list_schedules/1` filters by them.
 

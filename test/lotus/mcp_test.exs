@@ -482,6 +482,64 @@ defmodule Lotus.MCPTest do
                Lotus.list_visualizations(query.id)
     end
 
+    test "saves the charts of times, distributions and maps", %{query: query} do
+      client = client()
+
+      for {args, config} <- [
+            {%{"chart_type" => "boxplot", "x_field" => "name", "y_field" => "age"},
+             %{"chart_type" => "boxplot", "x_field" => "name", "y_field" => "age"}},
+            {%{
+               "chart_type" => "radial_bar",
+               "x_field" => "name",
+               "y_field" => "age",
+               "max_value" => 120
+             },
+             %{
+               "chart_type" => "radial_bar",
+               "x_field" => "name",
+               "y_field" => "age",
+               "max_value" => 120
+             }},
+            {%{
+               "chart_type" => "map",
+               "x_field" => "name",
+               "y_field" => "age",
+               "map" => "us-states"
+             },
+             %{
+               "chart_type" => "map",
+               "x_field" => "name",
+               "y_field" => "age",
+               "map" => "us-states"
+             }}
+          ] do
+        assert %{structured: %{"chart" => %{"config" => ^config}}} =
+                 call!(client, "save_chart", Map.put(args, "query_id", query.id))
+      end
+
+      assert %{is_error: true, text: "A timeline chart needs x2_field"} =
+               call!(client, "save_chart", %{
+                 "query_id" => query.id,
+                 "chart_type" => "timeline",
+                 "y_field" => "name",
+                 "x_field" => "age"
+               })
+
+      assert %{
+               is_error: true,
+               text: "Not a column of the query's result: open_field \"open\"" <> _
+             } =
+               call!(client, "save_chart", %{
+                 "query_id" => query.id,
+                 "chart_type" => "candlestick",
+                 "x_field" => "name",
+                 "open_field" => "open",
+                 "high_field" => "age",
+                 "low_field" => "age",
+                 "close_field" => "age"
+               })
+    end
+
     test "refuses a field that is not a column, and a missing one", %{query: query} do
       client = client()
 
