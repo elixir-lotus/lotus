@@ -730,7 +730,10 @@
   read-only, under the query's timeout, and resolved names in the query's
   schemas. PostgreSQL now runs the statement, its plan and its preflight in
   a savepoint there: a read-only run rolls back to it, and a run that writes
-  sets the timeout and search path back.
+  sets the timeout and search path back. The same holds in the Ecto
+  sandbox, whose transaction `Repo.in_transaction?/0` does not report: a
+  host's tests that ran a query with a search path no longer find the
+  rest of the test under it.
 
 - **Lotus Pro 1.0's tables are hidden, as Pro 0.1's were.** The built-in
   denies named `lotus_access_policies` and `lotus_pro_migrations`, so the

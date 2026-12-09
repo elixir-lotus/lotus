@@ -29,5 +29,9 @@ defmodule Lotus.Source.Adapters.Ecto.Transactions do
 
   @doc "Whether `repo` is in a transaction its caller opened, not Lotus."
   @spec callers?(module()) :: boolean()
-  def callers?(repo), do: repo.in_transaction?() and Process.get({__MODULE__, repo}) != true
+  def callers?(repo), do: repo.in_transaction?() and not owned?(repo)
+
+  @doc "Whether this process is inside a transaction Lotus opened on `repo`."
+  @spec owned?(module()) :: boolean()
+  def owned?(repo), do: Process.get({__MODULE__, repo}) == true
 end
