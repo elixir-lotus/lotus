@@ -626,14 +626,20 @@ defmodule Lotus.Source.Adapter do
   ]
 
   # Tables that Lotus's companions own, in any schema or none: Lotus Pro's
-  # policies and migrations, and the tables of Sake, which Lotus.MCP runs on:
+  # (every `lotus_pro_` table, and `lotus_access_policies` from before 1.0),
+  # the bookkeeping of phoenix_mountable, which Lotus Pro installs with, and
+  # the tables of Sake, which Lotus.MCP runs on:
   # its OAuth tables and `sake_tasks`. They hold policies, token hashes and
-  # other people's task results, never data to report on.
+  # other people's task results, members, audit events and public link
+  # tokens, never data to report on.
   # Not a `^lotus_` pattern: Lotus's own SQL aliases a subquery `lotus_sub`, and
   # SQLite's preflight reads that alias as a table.
   @owned_table_denies [
     "lotus_access_policies",
-    "lotus_pro_migrations",
+    {~r/.*/, ~r/^lotus_pro_/},
+    {nil, ~r/^lotus_pro_/},
+    {~r/.*/, ~r/^phoenix_mountable_/},
+    {nil, ~r/^phoenix_mountable_/},
     {~r/.*/, ~r/^sake_oauth_/},
     {nil, ~r/^sake_oauth_/},
     {~r/.*/, ~r/^sake_tasks$/},
@@ -642,7 +648,8 @@ defmodule Lotus.Source.Adapter do
 
   @doc """
   Table-level deny rules for the tables Lotus's companions own: Lotus Pro's
-  (`lotus_access_policies`, `lotus_pro_migrations`), every `sake_oauth_`
+  (every `lotus_pro_` table, and `lotus_access_policies`), the bookkeeping
+  of phoenix_mountable (every `phoenix_mountable_` table), every `sake_oauth_`
   table (the OAuth server of `Lotus.MCP`) and `sake_tasks` (where Sake keeps
   MCP task results), in any schema.
 

@@ -155,6 +155,9 @@ defmodule Lotus.Visibility.Matcher do
       table, acc when is_binary(table) ->
         %{acc | applies_to_all?: true, rules: add_table_rule(acc.rules, table)}
 
+      %Regex{} = table, acc ->
+        %{acc | applies_to_all?: true, rules: add_table_rule(acc.rules, table)}
+
       _other, acc ->
         %{acc | applies_to_all?: true}
     end)
@@ -189,6 +192,10 @@ defmodule Lotus.Visibility.Matcher do
 
   defp add_table_rule(set, table) when is_binary(table),
     do: %{set | bare: MapSet.put(set.bare, table)}
+
+  # A bare regex, like a bare name, matches the table in every schema.
+  defp add_table_rule(set, %Regex{} = table),
+    do: %{set | patterns: [{:any, table} | set.patterns]}
 
   defp add_table_rule(set, _other), do: set
 
@@ -357,6 +364,7 @@ defmodule Lotus.Visibility.Matcher do
 
   # Only a `nil` schema pattern matches a relation without a schema, so a
   # rule written for SQLite never matches a Postgres relation.
+  defp pattern_match?(:any, _val), do: true
   defp pattern_match?(%Regex{} = rx, val) when is_binary(val), do: Regex.match?(rx, val)
   defp pattern_match?(%Regex{}, nil), do: false
   defp pattern_match?(str, val) when is_binary(str) and is_binary(val), do: str == val

@@ -19,11 +19,13 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   alias Lotus.Query.Tokenizer.Profile
   alias Lotus.Source.Adapters.Ecto, as: EctoHelpers
   alias Lotus.Source.Adapters.Ecto.Dialects.Default
+  alias Lotus.Source.Adapters.Ecto.Transactions
   alias Lotus.SQL.FilterInjector
   alias Lotus.SQL.Identifier
   alias Lotus.SQL.SortInjector
 
   @default_statement_timeout_ms 5_000
+  @savepoint "lotus_run"
   @read_only_result :lotus_read_only_result
 
   @impl true
@@ -46,18 +48,17 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     # is undone before the connection goes back to the pool. Only the
     # outermost transaction can: rolling back a nested one fails the outer.
     roll_back? = read_only? and not repo.in_transaction?()
+    callers? = Transactions.callers?(repo)
 
     repo.transaction(
       fn ->
-        if read_only?, do: repo.query!("SET LOCAL transaction_read_only = on")
-        repo.query!("SET LOCAL statement_timeout = #{stmt_ms}")
+        result =
+          Transactions.own(repo, fn ->
+            scoped(repo, callers?, read_only?, fn ->
+              run_with_settings(repo, fun, read_only?, stmt_ms, search_path)
+            end)
+          end)
 
-        if search_path do
-          Identifier.validate_search_path!(search_path)
-          repo.query!("SET LOCAL search_path = #{search_path}")
-        end
-
-        result = fun.()
         if roll_back?, do: repo.rollback({@read_only_result, result}), else: result
       end,
       timeout: timeout
@@ -68,6 +69,63 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     end
   rescue
     e -> {:error, Exception.message(e)}
+  end
+
+  defp run_with_settings(repo, fun, read_only?, stmt_ms, search_path) do
+    if read_only?, do: repo.query!("SET LOCAL transaction_read_only = on")
+    repo.query!("SET LOCAL statement_timeout = #{stmt_ms}")
+    if search_path, do: set_search_path(repo, search_path)
+    fun.()
+  end
+
+  # `SET LOCAL` lasts until the outermost transaction ends, and Ecto opens no
+  # savepoint for a nested `transaction`. So when the caller is already in a
+  # transaction of its own (a host's `Repo.transaction`, not one Lotus opened
+  # for the run), a run's read-only mode,
+  # statement timeout and search path would hold for the rest of the
+  # caller's. A savepoint around the run puts them back: a read-only run rolls
+  # back to it, which also undoes whatever else the statement changed; a run
+  # that writes keeps its changes and sets the timeout and search path back.
+  defp scoped(_repo, false = _callers?, _read_only?, fun), do: fun.()
+
+  defp scoped(repo, true, read_only?, fun) do
+    %{rows: [[path, timeout]]} =
+      repo.query!("SELECT current_setting('search_path'), current_setting('statement_timeout')")
+
+    repo.query!("SAVEPOINT #{@savepoint}")
+
+    try do
+      result = fun.()
+      leave_savepoint(repo, read_only?, path, timeout)
+      result
+    catch
+      kind, reason ->
+        roll_back_to_savepoint(repo)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+  end
+
+  defp leave_savepoint(repo, true = _read_only?, _path, _timeout),
+    do: roll_back_to_savepoint(repo)
+
+  defp leave_savepoint(repo, false, path, timeout) do
+    case repo.query("RELEASE SAVEPOINT #{@savepoint}") do
+      {:ok, _} ->
+        repo.query!(
+          "SELECT set_config('search_path', $1, true), set_config('statement_timeout', $2, true)",
+          [path, timeout]
+        )
+
+      # A statement failed and aborted the transaction: rolling back to the
+      # savepoint ends that, and the settings with it.
+      {:error, _} ->
+        roll_back_to_savepoint(repo)
+    end
+  end
+
+  defp roll_back_to_savepoint(repo) do
+    repo.query("ROLLBACK TO SAVEPOINT #{@savepoint}")
+    repo.query("RELEASE SAVEPOINT #{@savepoint}")
   end
 
   # Interpolated into `SET LOCAL`, so only a non-negative integer.
@@ -416,17 +474,15 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   def query_plan(repo, %Statement{body: sql, params: params}, opts) do
     explain_sql = "EXPLAIN (FORMAT JSON) " <> sql
     search_path = Keyword.get(opts, :search_path)
+    callers? = Transactions.callers?(repo)
 
     result =
       repo.transaction(fn ->
-        repo.query!("SET LOCAL transaction_read_only = on")
-
-        if search_path do
-          Identifier.validate_search_path!(search_path)
-          repo.query!("SET LOCAL search_path = #{search_path}")
-        end
-
-        repo.query(explain_sql, params)
+        scoped(repo, callers?, true, fn ->
+          repo.query!("SET LOCAL transaction_read_only = on")
+          if search_path, do: set_search_path(repo, search_path)
+          repo.query(explain_sql, params)
+        end)
       end)
       |> case do
         {:ok, query_result} -> query_result
@@ -513,35 +569,34 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   defp statement_relations(repo, %Statement{body: sql, params: params, meta: meta}) do
     search_path = Map.get(meta, :search_path)
     explain = "EXPLAIN (VERBOSE, FORMAT JSON) " <> sql
+    callers? = Transactions.callers?(repo)
 
     result =
       repo.transaction(fn ->
-        repo.query!("SET LOCAL transaction_read_only = on")
+        scoped(repo, callers?, true, fn ->
+          repo.query!("SET LOCAL transaction_read_only = on")
+          if search_path, do: set_search_path(repo, search_path)
 
-        if search_path do
-          Identifier.validate_search_path!(search_path)
-          repo.query!("SET LOCAL search_path = #{search_path}")
-        end
+          case repo.query(explain, params) do
+            {:ok, %{rows: [[json]]}} ->
+              try do
+                json
+                |> parse_explain_plan()
+                |> collect_relations(MapSet.new())
+                |> then(&Enum.into(named_relations(repo, sql), &1))
+                |> then(&Enum.into(partitioned_ancestors(repo, &1), &1))
+              rescue
+                # An EXPLAIN plan with an unexpected shape should fail preflight
+                # cleanly, not crash the whole caller. Known cases: missing
+                # "Plan" key, unusual list wrappers, older/newer server JSON
+                # schemas.
+                e -> repo.rollback("Failed to parse EXPLAIN plan: #{Exception.message(e)}")
+              end
 
-        case repo.query(explain, params) do
-          {:ok, %{rows: [[json]]}} ->
-            try do
-              json
-              |> parse_explain_plan()
-              |> collect_relations(MapSet.new())
-              |> then(&Enum.into(named_relations(repo, sql), &1))
-              |> then(&Enum.into(partitioned_ancestors(repo, &1), &1))
-            rescue
-              # An EXPLAIN plan with an unexpected shape should fail preflight
-              # cleanly, not crash the whole caller. Known cases: missing
-              # "Plan" key, unusual list wrappers, older/newer server JSON
-              # schemas.
-              e -> repo.rollback("Failed to parse EXPLAIN plan: #{Exception.message(e)}")
-            end
-
-          {:error, err} ->
-            repo.rollback(format_error(err))
-        end
+            {:error, err} ->
+              repo.rollback(format_error(err))
+          end
+        end)
       end)
 
     case result do

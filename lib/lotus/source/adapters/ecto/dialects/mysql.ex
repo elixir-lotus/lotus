@@ -20,10 +20,15 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.MySQL do
   alias Lotus.Query.Tokenizer.Profile
   alias Lotus.Source.Adapters.Ecto, as: EctoHelpers
   alias Lotus.Source.Adapters.Ecto.Dialects.Default
+  alias Lotus.Source.Adapters.Ecto.Transactions
   alias Lotus.SQL.FilterInjector
   alias Lotus.SQL.SortInjector
 
   @default_statement_timeout_ms 5_000
+
+  @read_only_in_transaction "A read-only query cannot run inside an open transaction on MySQL: " <>
+                              "MySQL makes only the next transaction read-only. " <>
+                              "Run it outside the transaction, or with read_only: false."
 
   @impl true
   def source_type, do: :mysql
@@ -35,6 +40,18 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.MySQL do
   def execute_in_transaction(repo, fun, opts) do
     config = parse_transaction_config(opts)
 
+    # Inside the caller's transaction, `SET SESSION TRANSACTION READ ONLY`
+    # applies only to the next one, so the statement would run with writes
+    # allowed. Refused rather than run elsewhere: a caller in a transaction
+    # most likely wants to read what it wrote there.
+    if config.read_only and Transactions.callers?(repo) do
+      {:error, @read_only_in_transaction}
+    else
+      run_in_transaction(repo, fun, config)
+    end
+  end
+
+  defp run_in_transaction(repo, fun, config) do
     # checkout/1 pins one pool connection for capture + setup + tx + restore;
     # without it, each query outside repo.transaction can land on a different
     # member and leave SET SESSION state stranded. Setup must run before
@@ -47,7 +64,7 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.MySQL do
 
         try do
           setup_transaction_session(repo, config)
-          repo.transaction(fun, timeout: config.timeout)
+          Transactions.own(repo, fn -> repo.transaction(fun, timeout: config.timeout) end)
         after
           restore_session_state(repo, session_state)
         end

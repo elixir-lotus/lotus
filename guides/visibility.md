@@ -127,6 +127,7 @@ Table rules take several shapes:
 - `{~r/schema_pattern/, "table"}` — table in every matching schema
 - `{nil, "table"}` — table in a source with no namespace (SQLite)
 - `"table"` — table name in any schema (global rule)
+- `~r/pattern/` — table pattern in any schema (global rule)
 
 ```elixir
 allow: [
@@ -520,8 +521,11 @@ Lotus denies its own and the engine's internals regardless of your rules.
   `lotus_dashboard_cards`, `lotus_dashboard_filters`,
   `lotus_dashboard_card_filter_mappings`, `lotus_schedules`,
   `lotus_schedule_runs`
-- Lotus Pro's tables, in any schema: `lotus_access_policies`,
-  `lotus_pro_migrations`
+- Lotus Pro's tables, in any schema: every `lotus_pro_` table
+  (`~r/^lotus_pro_/`), and `lotus_access_policies` from before Pro 1.0: they
+  hold members, audit events, data rules and public link tokens
+- the bookkeeping tables of phoenix_mountable, which Lotus Pro installs
+  with, in any schema (`~r/^phoenix_mountable_/`)
 - the OAuth tables of Sake, which `Lotus.MCP` signs in with, in any
   schema (`~r/^sake_oauth_/`): they hold token and code hashes
 - `sake_tasks`, in any schema: Sake keeps the results of MCP tasks there,

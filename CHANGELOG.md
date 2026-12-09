@@ -709,6 +709,37 @@
 
 ### Fixed
 
+- **A run inside the caller's transaction leaves it as it found it.**
+  Lotus sets a query's read-only mode, statement timeout and search path
+  with `SET LOCAL`, which lasts until the outermost transaction ends, and
+  Ecto opens no savepoint for a nested transaction. A run inside a host's
+  own `Repo.transaction` left all three set, so what the host ran next was
+  read-only, under the query's timeout, and resolved names in the query's
+  schemas. PostgreSQL now runs the statement, its plan and its preflight in
+  a savepoint there: a read-only run rolls back to it, and a run that writes
+  sets the timeout and search path back.
+
+- **Lotus Pro 1.0's tables are hidden, as Pro 0.1's were.** The built-in
+  denies named `lotus_access_policies` and `lotus_pro_migrations`, so the
+  tables Pro 1.0 added (`lotus_pro_members`, `lotus_pro_audit_events`,
+  `lotus_pro_public_links`, `lotus_pro_data_rules` and the rest) showed in
+  the schema browser and could be queried. Every `lotus_pro_` table is now
+  denied, in any schema, and so are the bookkeeping tables of
+  phoenix_mountable (`phoenix_mountable_schema`,
+  `phoenix_mountable_backfills`), which Lotus Pro installs with.
+
+- **MySQL refuses a read-only query inside the caller's transaction.**
+  MySQL makes only the next transaction read-only, so a read-only query
+  run inside a host's own `Repo.transaction` ran with writes allowed, with
+  only the deny list of keywords in the way. It now returns an error that
+  says so; run it outside the transaction, or with `read_only: false`. See
+  "Queries inside your own transaction" in the configuration guide.
+
+- **A bare regex in `table_visibility` matches the table in every schema.**
+  The guide and `Lotus.Visibility` show `deny: [~r/^audit_/]`, but the
+  matcher dropped a regex that was not in a `{schema, table}` tuple, so the
+  rule hid nothing. It now matches like a bare table name.
+
 - **An optional block inside a JSON array is a block again.** Since the
   tokenizer's rewrite (#385), `[[` opened a block only where no single `[`
   was open, so in an Elasticsearch request
