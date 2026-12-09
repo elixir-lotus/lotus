@@ -728,6 +728,13 @@
   phoenix_mountable (`phoenix_mountable_schema`,
   `phoenix_mountable_backfills`), which Lotus Pro installs with.
 
+- **MySQL refuses a read-only query inside the caller's transaction.**
+  MySQL makes only the next transaction read-only, so a read-only query
+  run inside a host's own `Repo.transaction` ran with writes allowed, with
+  only the deny list of keywords in the way. It now returns an error that
+  says so; run it outside the transaction, or with `read_only: false`. See
+  "Queries inside your own transaction" in the configuration guide.
+
 - **A bare regex in `table_visibility` matches the table in every schema.**
   The guide and `Lotus.Visibility` show `deny: [~r/^audit_/]`, but the
   matcher dropped a regex that was not in a `{schema, table}` tuple, so the

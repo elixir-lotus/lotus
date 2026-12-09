@@ -673,6 +673,32 @@ Even with `read_only: false`, the following safety checks still apply:
 - **Table visibility rules** — queries against blocked tables are still denied
 - **Preflight authorization** — schema and table access controls are still enforced
 
+### Queries inside your own transaction
+
+You can call Lotus inside a transaction of your own, to read rows you wrote
+earlier in it:
+
+```elixir
+Repo.transaction(fn ->
+  Repo.insert!(order)
+  Lotus.run_statement("SELECT count(*) FROM orders", [])
+end)
+```
+
+The query sees your uncommitted rows, and what each database does with
+read-only mode differs:
+
+- **PostgreSQL** makes the query read-only inside your transaction, then
+  puts your transaction back as it was: still writable, with its own
+  statement timeout and search path.
+- **SQLite** makes the connection read-only for the query, then writable
+  again.
+- **MySQL** refuses a read-only query inside your transaction, with an
+  error. MySQL can only make the *next* transaction read-only, not the one
+  already open, so the query would run with writes allowed. Run it outside
+  your transaction, or pass `read_only: false` if your code wrote the
+  statement and you accept that it may write.
+
 ## Read-Only Repositories (Recommended)
 
 For the strongest guarantee that no writes can occur, point Lotus at an Ecto repository

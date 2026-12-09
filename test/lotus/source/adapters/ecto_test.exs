@@ -228,6 +228,41 @@ defmodule Lotus.Source.Adapters.EctoTest do
         assert %{rows: [[1]]} = Repo.query!("SELECT count(*) FROM lotus_written")
       end)
     end
+
+    # MySQL makes only the next transaction read-only, so a read-only run in
+    # the caller's open transaction could write: it is refused.
+    @tag :mysql
+    test "mysql refuses a read-only run inside the caller's transaction" do
+      adapter = MySQL.wrap("my", MysqlRepo)
+
+      MysqlRepo.transaction(fn ->
+        assert {:error, message} = Adapter.execute_query(adapter, "SELECT 1", [], [])
+        assert message =~ "cannot run inside an open transaction on MySQL"
+      end)
+    end
+
+    @tag :mysql
+    test "mysql runs a read-write statement inside the caller's transaction" do
+      adapter = MySQL.wrap("my", MysqlRepo)
+
+      MysqlRepo.transaction(fn ->
+        MysqlRepo.query!("CREATE TEMPORARY TABLE lotus_written (id int)")
+
+        assert {:ok, _} =
+                 Adapter.execute_query(adapter, "INSERT INTO lotus_written VALUES (1)", [],
+                   read_only: false
+                 )
+
+        assert %{rows: [[1]]} = MysqlRepo.query!("SELECT COUNT(*) FROM lotus_written")
+      end)
+    end
+
+    @tag :mysql
+    test "mysql runs a read-only statement outside a transaction" do
+      adapter = MySQL.wrap("my", MysqlRepo)
+
+      assert {:ok, %{rows: [[1]]}} = Adapter.execute_query(adapter, "SELECT 1", [], [])
+    end
   end
 
   describe "transaction/3" do
