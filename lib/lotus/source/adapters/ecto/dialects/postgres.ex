@@ -19,6 +19,7 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   alias Lotus.Query.Tokenizer.Profile
   alias Lotus.Source.Adapters.Ecto, as: EctoHelpers
   alias Lotus.Source.Adapters.Ecto.Dialects.Default
+  alias Lotus.Source.Adapters.Ecto.Transactions
   alias Lotus.SQL.FilterInjector
   alias Lotus.SQL.Identifier
   alias Lotus.SQL.SortInjector
@@ -46,17 +47,16 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     # changed in the session (a `set_config(..., false)`, a cursor, a LISTEN)
     # is undone before the connection goes back to the pool. Only the
     # outermost transaction can: rolling back a nested one fails the outer.
-    nested? = repo.in_transaction?()
-    roll_back? = read_only? and not nested?
+    roll_back? = read_only? and not repo.in_transaction?()
+    callers? = Transactions.callers?(repo)
 
     repo.transaction(
       fn ->
         result =
-          scoped(repo, nested?, read_only?, fn ->
-            if read_only?, do: repo.query!("SET LOCAL transaction_read_only = on")
-            repo.query!("SET LOCAL statement_timeout = #{stmt_ms}")
-            if search_path, do: set_search_path(repo, search_path)
-            fun.()
+          Transactions.own(repo, fn ->
+            scoped(repo, callers?, read_only?, fn ->
+              run_with_settings(repo, fun, read_only?, stmt_ms, search_path)
+            end)
           end)
 
         if roll_back?, do: repo.rollback({@read_only_result, result}), else: result
@@ -71,14 +71,22 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     e -> {:error, Exception.message(e)}
   end
 
+  defp run_with_settings(repo, fun, read_only?, stmt_ms, search_path) do
+    if read_only?, do: repo.query!("SET LOCAL transaction_read_only = on")
+    repo.query!("SET LOCAL statement_timeout = #{stmt_ms}")
+    if search_path, do: set_search_path(repo, search_path)
+    fun.()
+  end
+
   # `SET LOCAL` lasts until the outermost transaction ends, and Ecto opens no
   # savepoint for a nested `transaction`. So when the caller is already in a
-  # transaction (a host's `Repo.transaction`), a run's read-only mode,
+  # transaction of its own (a host's `Repo.transaction`, not one Lotus opened
+  # for the run), a run's read-only mode,
   # statement timeout and search path would hold for the rest of the
   # caller's. A savepoint around the run puts them back: a read-only run rolls
   # back to it, which also undoes whatever else the statement changed; a run
   # that writes keeps its changes and sets the timeout and search path back.
-  defp scoped(_repo, false = _nested?, _read_only?, fun), do: fun.()
+  defp scoped(_repo, false = _callers?, _read_only?, fun), do: fun.()
 
   defp scoped(repo, true, read_only?, fun) do
     %{rows: [[path, timeout]]} =
@@ -466,11 +474,11 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   def query_plan(repo, %Statement{body: sql, params: params}, opts) do
     explain_sql = "EXPLAIN (FORMAT JSON) " <> sql
     search_path = Keyword.get(opts, :search_path)
-    nested? = repo.in_transaction?()
+    callers? = Transactions.callers?(repo)
 
     result =
       repo.transaction(fn ->
-        scoped(repo, nested?, true, fn ->
+        scoped(repo, callers?, true, fn ->
           repo.query!("SET LOCAL transaction_read_only = on")
           if search_path, do: set_search_path(repo, search_path)
           repo.query(explain_sql, params)
@@ -561,11 +569,11 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
   defp statement_relations(repo, %Statement{body: sql, params: params, meta: meta}) do
     search_path = Map.get(meta, :search_path)
     explain = "EXPLAIN (VERBOSE, FORMAT JSON) " <> sql
-    nested? = repo.in_transaction?()
+    callers? = Transactions.callers?(repo)
 
     result =
       repo.transaction(fn ->
-        scoped(repo, nested?, true, fn ->
+        scoped(repo, callers?, true, fn ->
           repo.query!("SET LOCAL transaction_read_only = on")
           if search_path, do: set_search_path(repo, search_path)
 
