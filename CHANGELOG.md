@@ -709,6 +709,15 @@
 
 ### Fixed
 
+- **A statement's search path ends with its run.** Lotus sets a query's
+  `search_path` with `SET LOCAL`, which lasts until the outermost
+  transaction ends. A run inside the caller's own transaction (a host's
+  `Repo.transaction`, or every test under the Ecto sandbox) left it set, so
+  what ran next in that transaction, Lotus Pro's own lookups included,
+  resolved names in the query's schemas ("relation `lotus_pro_workspaces`
+  does not exist"). PostgreSQL now puts the caller's search path back after
+  the statement, its plan and its preflight.
+
 - **An optional block inside a JSON array is a block again.** Since the
   tokenizer's rewrite (#385), `[[` opened a block only where no single `[`
   was open, so in an Elasticsearch request

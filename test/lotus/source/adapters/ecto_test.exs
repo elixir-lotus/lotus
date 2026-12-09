@@ -187,6 +187,21 @@ defmodule Lotus.Source.Adapters.EctoTest do
 
       assert result.columns == ["num"]
     end
+
+    # The sandbox runs each test in a transaction, as a host that calls Lotus
+    # inside its own `Repo.transaction` does: the statement's search path
+    # must not outlive the run there.
+    test "puts back the caller's search_path when it runs in the caller's transaction" do
+      adapter = EctoAdapter.wrap("main", Repo)
+      %{rows: [[before]]} = Repo.query!("SELECT current_setting('search_path')")
+
+      assert {:ok, %{rows: [["pg_catalog"]]}} =
+               Adapter.execute_query(adapter, "SELECT current_schemas(false)[1]", [],
+                 search_path: "pg_catalog"
+               )
+
+      assert %{rows: [[^before]]} = Repo.query!("SELECT current_setting('search_path')")
+    end
   end
 
   describe "transaction/3" do

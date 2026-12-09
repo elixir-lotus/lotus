@@ -52,12 +52,7 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
         if read_only?, do: repo.query!("SET LOCAL transaction_read_only = on")
         repo.query!("SET LOCAL statement_timeout = #{stmt_ms}")
 
-        if search_path do
-          Identifier.validate_search_path!(search_path)
-          repo.query!("SET LOCAL search_path = #{search_path}")
-        end
-
-        result = fun.()
+        result = with_search_path(repo, search_path, fun)
         if roll_back?, do: repo.rollback({@read_only_result, result}), else: result
       end,
       timeout: timeout
@@ -68,6 +63,35 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     end
   rescue
     e -> {:error, Exception.message(e)}
+  end
+
+  # Runs `fun` with the search path set for the transaction, and puts the
+  # caller's back afterwards. `SET LOCAL` lasts until the outermost
+  # transaction ends: when the caller is already in one (a host's
+  # `Repo.transaction`, or the Ecto sandbox in its tests, which
+  # `in_transaction?/0` does not see) the rest of it, and Lotus Pro's own
+  # lookups after the run, would otherwise resolve names in the statement's
+  # schemas.
+  defp with_search_path(_repo, nil, fun), do: fun.()
+
+  defp with_search_path(repo, search_path, fun) do
+    Identifier.validate_search_path!(search_path)
+    %{rows: [[previous]]} = repo.query!("SELECT current_setting('search_path')")
+    repo.query!("SET LOCAL search_path = #{search_path}")
+
+    try do
+      fun.()
+    after
+      restore_search_path(repo, previous)
+    end
+  end
+
+  # The transaction may have failed by now, and then there is nothing to put
+  # back: its rollback ends the setting.
+  defp restore_search_path(repo, previous) do
+    repo.query("SELECT set_config('search_path', $1, true)", [previous])
+  rescue
+    _ -> :ok
   end
 
   # Interpolated into `SET LOCAL`, so only a non-negative integer.
@@ -420,13 +444,7 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
     result =
       repo.transaction(fn ->
         repo.query!("SET LOCAL transaction_read_only = on")
-
-        if search_path do
-          Identifier.validate_search_path!(search_path)
-          repo.query!("SET LOCAL search_path = #{search_path}")
-        end
-
-        repo.query(explain_sql, params)
+        with_search_path(repo, search_path, fn -> repo.query(explain_sql, params) end)
       end)
       |> case do
         {:ok, query_result} -> query_result
@@ -518,30 +536,27 @@ defmodule Lotus.Source.Adapters.Ecto.Dialects.Postgres do
       repo.transaction(fn ->
         repo.query!("SET LOCAL transaction_read_only = on")
 
-        if search_path do
-          Identifier.validate_search_path!(search_path)
-          repo.query!("SET LOCAL search_path = #{search_path}")
-        end
+        with_search_path(repo, search_path, fn ->
+          case repo.query(explain, params) do
+            {:ok, %{rows: [[json]]}} ->
+              try do
+                json
+                |> parse_explain_plan()
+                |> collect_relations(MapSet.new())
+                |> then(&Enum.into(named_relations(repo, sql), &1))
+                |> then(&Enum.into(partitioned_ancestors(repo, &1), &1))
+              rescue
+                # An EXPLAIN plan with an unexpected shape should fail preflight
+                # cleanly, not crash the whole caller. Known cases: missing
+                # "Plan" key, unusual list wrappers, older/newer server JSON
+                # schemas.
+                e -> repo.rollback("Failed to parse EXPLAIN plan: #{Exception.message(e)}")
+              end
 
-        case repo.query(explain, params) do
-          {:ok, %{rows: [[json]]}} ->
-            try do
-              json
-              |> parse_explain_plan()
-              |> collect_relations(MapSet.new())
-              |> then(&Enum.into(named_relations(repo, sql), &1))
-              |> then(&Enum.into(partitioned_ancestors(repo, &1), &1))
-            rescue
-              # An EXPLAIN plan with an unexpected shape should fail preflight
-              # cleanly, not crash the whole caller. Known cases: missing
-              # "Plan" key, unusual list wrappers, older/newer server JSON
-              # schemas.
-              e -> repo.rollback("Failed to parse EXPLAIN plan: #{Exception.message(e)}")
-            end
-
-          {:error, err} ->
-            repo.rollback(format_error(err))
-        end
+            {:error, err} ->
+              repo.rollback(format_error(err))
+          end
+        end)
       end)
 
     case result do
