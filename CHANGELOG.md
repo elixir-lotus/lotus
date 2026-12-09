@@ -716,6 +716,12 @@
 
 ### Fixed
 
+- **Testing a connection works with DBConnection 2.10.3 and later.** That
+  release wraps a pool's options in `DBConnection.SensitiveData`, and the
+  connection test handed the wrapped options to the driver, which failed
+  with `DBConnection.SensitiveData does not implement the Access
+  behaviour`.
+
 - **A run inside the caller's transaction leaves it as it found it.**
   Lotus sets a query's read-only mode, statement timeout and search path
   with `SET LOCAL`, which lasts until the outermost transaction ends, and

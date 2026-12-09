@@ -1005,11 +1005,16 @@ defmodule Lotus.Source.Adapters.Ecto do
            connection.child_spec(config),
          true <- Code.ensure_loaded?(driver),
          true <- function_exported?(driver, :connect, 1) do
-      {:ok, driver, opts}
+      {:ok, driver, unwrap(opts)}
     else
       _other -> :error
     end
   end
+
+  # DBConnection 2.10.3 and later wrap the options in a struct, so they
+  # stay out of logs.
+  defp unwrap(%{__struct__: DBConnection.SensitiveData, data: opts}), do: opts
+  defp unwrap(opts), do: opts
 
   defp connect_once(driver, opts) do
     case driver.connect(opts) do
