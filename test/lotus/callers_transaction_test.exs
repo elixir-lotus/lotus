@@ -9,6 +9,8 @@ defmodule Lotus.CallersTransactionTest do
   use Lotus.Case, async: false
 
   alias Lotus.Fixtures
+  alias Lotus.Query.Statement
+  alias Lotus.Source.Adapter
   alias Lotus.Test.{MysqlRepo, Repo}
 
   @settings "SELECT current_setting('search_path'), current_setting('statement_timeout')"
@@ -29,6 +31,48 @@ defmodule Lotus.CallersTransactionTest do
       assert %{rows: [^before]} = Repo.query!(@settings)
       assert %{rows: [["off"]]} = Repo.query!("SELECT current_setting('transaction_read_only')")
     end)
+  end
+
+  # The Ecto sandbox runs each test in a transaction that
+  # `Repo.in_transaction?/0` does not report, and turns each transaction a
+  # run opens into a savepoint: committing one would keep its SET LOCAL.
+  test "PostgreSQL leaves the sandbox's transaction as it was" do
+    %{rows: [before]} = Repo.query!(@settings)
+
+    assert {:ok, %{rows: [[0]]}} =
+             Lotus.run_statement("SELECT count(*) FROM test_users", [],
+               repo: "postgres",
+               search_path: "reporting, public"
+             )
+
+    assert {:ok, _plan} =
+             Adapter.query_plan(
+               Lotus.Source.get_source!("postgres"),
+               %Statement{body: "SELECT count(*) FROM test_users", params: []},
+               search_path: "reporting, public"
+             )
+
+    assert %{rows: [^before]} = Repo.query!(@settings)
+    assert %{rows: [["off"]]} = Repo.query!("SELECT current_setting('transaction_read_only')")
+  end
+
+  test "PostgreSQL keeps a write in the sandbox's transaction and puts the settings back" do
+    %{rows: [before]} = Repo.query!(@settings)
+
+    assert {:ok, _} =
+             Lotus.run_statement(
+               "INSERT INTO test_users (name, email, inserted_at, updated_at) " <>
+                 "VALUES ('Written by Lotus', 'l@example.com', now(), now())",
+               [],
+               repo: "postgres",
+               read_only: false,
+               search_path: "reporting, public"
+             )
+
+    assert %{rows: [^before]} = Repo.query!(@settings)
+
+    assert %{rows: [[1]]} =
+             Repo.query!("SELECT count(*) FROM test_users WHERE email = 'l@example.com'")
   end
 
   test "PostgreSQL opens no savepoint for a run outside the caller's transaction" do
