@@ -26,7 +26,7 @@ Add `lotus` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:lotus, "~> 1.0"}
+    {:lotus, "~> 2.0"}
   ]
 end
 ```
@@ -349,8 +349,8 @@ Add `lotus_web` to your dependencies:
 ```elixir
 def deps do
   [
-    {:lotus, "~> 1.0"},
-    {:lotus_web, "~> 1.0"}
+    {:lotus, "~> 2.0"},
+    {:lotus_web, "~> 2.0"}
   ]
 end
 ```

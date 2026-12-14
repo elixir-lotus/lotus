@@ -2,7 +2,7 @@ defmodule Lotus.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/elixir-lotus/lotus"
-  @version "2.0.0-dev"
+  @version "2.0.0"
 
   def project do
     [
@@ -53,7 +53,7 @@ defmodule Lotus.MixProject do
       {:postgrex, "~> 0.20", optional: true},
       {:req, "~> 0.5", optional: true},
       {:swoosh, "~> 1.16", optional: true},
-      {:sake, "~> 0.5", optional: true},
+      {:sake, "~> 0.7", optional: true},
       {:telemetry, "~> 1.0"},
       {:tz, "~> 0.28"},
 

@@ -6,7 +6,8 @@ guide](https://hexdocs.pm/lotus_web/upgrading-to-v2.html) as well.
 
 **Every app runs section 1**, the v7 migration, before it deploys 2.0. The
 other sections each say who they affect. Most host apps that never wrote an
-adapter or a middleware need sections 1 and 5 at most.
+adapter or a middleware need sections 1 and 5 at most, and section 7 if
+they serve `Lotus.MCP`.
 
 Sections 2, 3 and 6 remove what 1.x deprecated: an app or an adapter that
 compiles on the last 1.x release without deprecation warnings has nothing
@@ -373,3 +374,34 @@ Who is affected: code that scanned raw text with it. Use
 -  names = Regex.scan(Lotus.Variables.regex(), sql, capture: :all_but_first) |> List.flatten()
 +  names = Lotus.Variables.extract_names(sql)
 ```
+
+---
+
+## 7. `Lotus.MCP` needs Sake 0.7
+
+Who is affected: an app that serves `Lotus.MCP`. Lotus 2.0 builds its MCP
+server on Sake 0.7 or later, so change the requirement in `mix.exs`:
+
+```diff
+-      {:sake, "~> 0.4"},
++      {:sake, "~> 0.7"},
+```
+
+If your app keeps MCP tasks in the database with `Sake.Tasks.Store.Ecto` and
+already has a `sake_tasks` table, add the columns Sake uses since 0.5 to recover a
+task's execution:
+
+```elixir
+defmodule MyApp.Repo.Migrations.AddSakeTaskExecution do
+  use Ecto.Migration
+  def up, do: Sake.Tasks.Migration.add_execution()
+  def down, do: Sake.Tasks.Migration.remove_execution()
+end
+```
+
+A new install creates the table with these columns already
+(`Sake.Tasks.Migration.up/1`).
+
+One behaviour changes: a task whose tool the `:after_list` middleware hides
+from the person is now answered as a task that does not exist, as the tool
+itself is.

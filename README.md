@@ -51,8 +51,8 @@ Get a fully working BI dashboard in your Phoenix app in under 5 minutes.
 # mix.exs
 def deps do
   [
-    {:lotus, "~> 1.0"},
-    {:lotus_web, "~> 1.0"}
+    {:lotus, "~> 2.0"},
+    {:lotus_web, "~> 2.0"}
   ]
 end
 ```
@@ -276,7 +276,7 @@ multi-turn conversation support, and query optimization.
 
 ### MCP Server
 
-Let Claude Code (or any MCP client) work with your Lotus data as a signed-in user of your app. Add `{:sake, "~> 0.5"}`, set up Sake's authorization with your login, and mount the endpoint:
+Let Claude Code (or any MCP client) work with your Lotus data as a signed-in user of your app. Add `{:sake, "~> 0.7"}`, set up Sake's authorization with your login, and mount the endpoint:
 
 ```elixir
 sake_endpoint "/lotus/mcp", server: Lotus.MCP, auth: true
