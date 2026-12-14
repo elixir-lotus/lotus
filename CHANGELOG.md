@@ -1,6 +1,22 @@
 # Changelog
 
-## [Unreleased]
+## [2.0.0] - 2026-12-14
+
+Lotus 2.0 runs on a schedule. A schedule runs a saved query or a dashboard on a
+cron expression in a time zone, and delivers its results by email, to Slack or
+to a webhook; an alert checks a query's result and sends only when it crosses a
+line. The scheduler runs on Oban, or on its own without it. Queries and
+dashboards get an owner and a tenant, dashboard cards get tabs, and
+`Lotus.diff/3` compares the rows of two queries. A statement can be stopped
+while it runs, streamed instead of held, and given connection settings for
+row-level security. This release also closes many ways round the read-only
+check, the visibility rules and the column policies, on every built-in
+database, and makes the column check about 11 times faster.
+
+Upgrading: run the v7 migration before you deploy, add `{:req_llm, "~> 1.29"}`
+if you use the AI features (it is now optional), and move to Sake 0.7 if you
+serve `Lotus.MCP`. What 1.x deprecated is removed. The
+[v2 upgrade guide](guides/upgrading-to-v2.md) lists every step.
 
 ### Breaking Changes
 
@@ -31,8 +47,8 @@
   the SQL in the v2 upgrade guide. A name that was unique across the table
   is now unique within a tenant, and among the rows without one.
 
-- **`Lotus.MCP` needs Sake 0.5.** An app that serves `Lotus.MCP` changes
-  its requirement to `{:sake, "~> 0.5"}`. A task whose tool the
+- **`Lotus.MCP` needs Sake 0.7.** An app that serves `Lotus.MCP` changes
+  its requirement to `{:sake, "~> 0.7"}`. A task whose tool the
   `:after_list` middleware hides is now answered as a task that does not
   exist. An app on `Sake.Tasks.Store.Ecto` with an existing `sake_tasks`
   table adds the new columns with `Sake.Tasks.Migration.add_execution/1`.
