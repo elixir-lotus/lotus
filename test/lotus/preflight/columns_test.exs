@@ -70,11 +70,125 @@ defmodule Lotus.Preflight.ColumnsTest do
           "SELECT to_json(u) FROM users u",
           "SELECT row_to_json(users) FROM users",
           "SELECT to_json(u.*) FROM users u",
-          "WITH c AS (SELECT * FROM users) SELECT to_json(c) FROM c"
+          "WITH c AS (SELECT * FROM users) SELECT to_json(c) FROM c",
+          # Bug A: comma after JOIN ... ON / USING
+          "SELECT to_json(u) FROM generate_series(1, 1) a JOIN generate_series(1, 1) b ON true, users u",
+          "SELECT to_json(u) FROM posts p JOIN orders o ON o.id = p.id, users u",
+          "SELECT to_json(u) FROM posts p JOIN orders o USING (id), users u",
+          # Bug B: parenthesized joins (including nested and derived tables)
+          "SELECT to_json(u) FROM (users u CROSS JOIN generate_series(1, 1) g)",
+          "SELECT to_json(u) FROM (users u INNER JOIN posts p ON p.user_id = u.id)",
+          "SELECT to_json(u) FROM (users u LEFT JOIN posts p ON p.user_id = u.id)",
+          "SELECT to_json(u) FROM ((users u RIGHT JOIN posts p ON p.user_id = u.id) FULL JOIN orders o ON o.user_id = u.id)",
+          "SELECT to_json(u) FROM ((SELECT 1 AS id) t CROSS JOIN users u)",
+          # Bug C: FROM in IS [NOT] DISTINCT FROM and keywords as AS labels
+          "SELECT 1 IS DISTINCT FROM 2 AS a, u AS r FROM users u",
+          "SELECT 1 IS NOT DISTINCT FROM 2 AS a, u AS r FROM users u",
+          "SELECT 1 AS from, u AS r FROM users u",
+          "SELECT 1 AS where, to_json(u) FROM users u",
+          "SELECT 1 AS order, to_json(u) FROM users u",
+          "SELECT to_json(u), 1 AS distinct FROM users u",
+          "SELECT to_json(u), 1 qualify FROM users u",
+          "SELECT to_json(u), 1 minus FROM users u",
+          "SELECT 1 minus, to_json(u) FROM users u",
+          "SELECT EXTRACT(year FROM u.created_at), to_json(u) FROM users u"
         ] do
       test "refuses a whole-row reference: #{sql}" do
         assert {:error, "Query reads whole rows of " <> _} = check(unquote(sql))
       end
+    end
+
+    for sql <- [
+          # Bug A controls
+          "SELECT u.name FROM generate_series(1, 1) a JOIN generate_series(1, 1) b ON true, users u",
+          "SELECT name FROM users u JOIN orders o ON o.tags = ARRAY['a', 'b'] AND o.user_id = u.id",
+          # Bug B controls
+          "SELECT u.name, g FROM (users u CROSS JOIN generate_series(1, 1) g)",
+          "SELECT u.name FROM (users u INNER JOIN orders o ON o.user_id = u.id)",
+          "SELECT u.name FROM ((users u LEFT JOIN posts p ON p.user_id = u.id) JOIN orders o ON o.user_id = u.id)",
+          # Bug C controls
+          "SELECT 1 IS DISTINCT FROM 2 AS a, u.name FROM users u",
+          "SELECT 1 IS NOT DISTINCT FROM 2 AS a, u.name FROM users u",
+          "SELECT 1 AS from, u.name FROM users u",
+          "SELECT 1 AS from FROM users",
+          "SELECT 1 AS where, u.name FROM users u",
+          "SELECT 1 AS union, u.name FROM users u",
+          "SELECT u.name, 1 AS distinct FROM users u",
+          "SELECT u.name, 1 qualify FROM users u",
+          "SELECT u.name, 1 minus FROM users u",
+          "SELECT id FROM users MINUS SELECT id FROM posts",
+          "SELECT EXTRACT(year FROM u.created_at), u.name FROM users u",
+          # Bug D controls
+          "SELECT DISTINCT ON (id) * FROM users",
+          "SELECT DISTINCT ON (id) u.* FROM users u",
+          "SELECT (1 + 2) * 3 FROM users",
+          # Bug E controls
+          "SELECT * FROM (SELECT * FROM users) t",
+          "WITH c AS (SELECT * FROM users) SELECT * FROM c",
+          "SELECT name FROM users WHERE EXISTS (SELECT 1 FROM users)",
+          "SELECT name FROM users WHERE (SELECT count(*) FROM users) > 0"
+        ] do
+      test "passes safe query: #{sql}" do
+        assert :ok = check(unquote(sql))
+      end
+    end
+
+    for sql <- [
+          "SELECT u.to_json FROM users u",
+          "SELECT u . to_jsonb FROM users u",
+          "SELECT U.TO_JSON FROM users u",
+          ~s(SELECT u."row_to_json" FROM users u),
+          "SELECT users.quote_literal FROM users",
+          "SELECT public.users.to_json FROM public.users",
+          "SELECT u.array_agg FROM users u",
+          "SELECT u.error_on_null FROM users u",
+          "SELECT u.st_asflatgeobuf FROM users u",
+          "SELECT u.st_asgeobuf FROM users u",
+          "SELECT u.st_asgeojson FROM users u",
+          "SELECT u.st_asmvt FROM users u",
+          "SELECT (SELECT u.to_json) ->> 'ssn' AS x FROM users u",
+          "SELECT name FROM users u WHERE u.to_json ->> 'ssn' LIKE '1%'",
+          "SELECT name FROM users u ORDER BY u.record_send",
+          "SELECT count(*) FROM users u GROUP BY u.to_jsonb",
+          "SELECT p.id FROM posts p JOIN users u ON u.to_json ->> 'ssn' = p.title",
+          "SELECT x FROM users u, LATERAL (SELECT u.concat AS x) y",
+          "SELECT 1 FROM users u, generate_series(1, length(u.to_json::text)) n",
+          "SELECT t.record FROM (SELECT * FROM users) t",
+          "SELECT 1 IS DISTINCT FROM 2 AS a, u.to_json FROM users u",
+          "SELECT 1 AS from, u.to_json FROM users u",
+          "SELECT name IS DISTINCT FROM u.quote_literal FROM users u",
+          "SELECT u.to_json FROM (users u CROSS JOIN posts p)",
+          "SELECT t.max FROM (SELECT max(id) FROM users) t",
+          ~s(SELECT t.to_json FROM (SELECT *, 1 AS "TO_JSON" FROM users\) t)
+        ] do
+      test "refuses a function called on a row in attribute notation: #{sql}" do
+        assert {:error, "Query reads ." <> _} = check(unquote(sql))
+      end
+    end
+
+    test "refuses a row attribute call even when a column pattern matches the attribute name" do
+      matcher =
+        Visibility.compile(%{
+          column: [
+            {"public", "users", ~r/to_json|ssn/, [action: :mask, mask: :last4]},
+            {"public", "users", "email", :omit}
+          ]
+        })
+
+      assert {:error, "Query reads .to_json" <> _} =
+               Columns.check("SELECT u.to_json FROM users u", @postgres, matcher, @relations)
+    end
+
+    test "allows a function's schema and an unqualified column of a function's name" do
+      assert :ok = check("SELECT pg_catalog.to_json(1) FROM users u")
+      assert :ok = check("SELECT st_asgeojson(u.geom), public.st_asgeojson(u.geom) FROM users u")
+      assert :ok = check("SELECT u.name, max FROM users u, (SELECT max(id) FROM posts) p")
+      assert :ok = check("SELECT p.top FROM users u, (SELECT max(id) AS top FROM posts) p")
+    end
+
+    test "takes a dotted name for a column where the database does" do
+      assert :ok = check("SELECT u.max FROM users u", Profile.for_language("sql:mysql"))
+      assert :ok = check("SELECT u.max FROM users u", Profile.for_language("sql:sqlite"))
     end
 
     for sql <- [
@@ -108,9 +222,32 @@ defmodule Lotus.Preflight.ColumnsTest do
                ])
     end
 
-    test "refuses * across a set operation" do
-      assert {:error, "Query combines * with UNION" <> _} =
-               check("SELECT name, name FROM users UNION SELECT * FROM users")
+    for sql <- [
+          "SELECT name, name FROM users UNION SELECT * FROM users",
+          # Bug D: * after closing parenthesis (e.g. DISTINCT ON (id) *)
+          "SELECT 1 AS a, '' AS b, '' AS c, '' AS d UNION ALL (SELECT DISTINCT ON (id) * FROM users)",
+          "SELECT 1 AS a, '' AS b, '' AS c, '' AS d UNION ALL (SELECT DISTINCT ON (id) u.* FROM users u)",
+          "SELECT DISTINCT ON (id) * FROM users INTERSECT SELECT 1, 'a', 'b', 'c'",
+          "SELECT 1, 'a', 'b', 'c' EXCEPT SELECT DISTINCT ON (id) * FROM users",
+          "SELECT * FROM users MINUS SELECT * FROM posts"
+        ] do
+      test "refuses * across a set operation: #{sql}" do
+        assert {:error, "Query combines * with UNION" <> _} = check(unquote(sql))
+      end
+    end
+
+    # Bug E: * or TABLE inside a subquery whose columns don't reach the result
+    for sql <- [
+          "SELECT (1, 'Ann', 'ann@example.test', 'SSN-') < (SELECT * FROM users) AS x",
+          "SELECT (1, 'Ann', 'ann@example.test', 'SSN-') < (SELECT u.* FROM users u) AS x",
+          "SELECT (1, 'Ann', 'ann@example.test', 'SSN-') < (TABLE users) AS x",
+          "SELECT (1, 'Ann', 'ann@example.test', 'SSN-') < (WITH c AS (SELECT 1) TABLE users) AS x",
+          "SELECT name FROM users WHERE (1, 'Ann', 'ann@example.test', 'SSN-') IN (SELECT * FROM users)",
+          "SELECT name FROM users WHERE EXISTS (SELECT * FROM users)"
+        ] do
+      test "refuses * in a subquery whose columns don't reach the result: #{sql}" do
+        assert {:error, "Query uses * inside a subquery" <> _} = check(unquote(sql))
+      end
     end
 
     # `TABLE users` is `SELECT * FROM users`: after a first branch it would
@@ -119,7 +256,8 @@ defmodule Lotus.Preflight.ColumnsTest do
           "SELECT name, email FROM orders UNION ALL TABLE users",
           "SELECT id, name FROM users EXCEPT TABLE public.users",
           "TABLE users INTERSECT SELECT id, name FROM users",
-          "(TABLE users) UNION (SELECT id, name FROM users)"
+          "(TABLE users) UNION (SELECT id, name FROM users)",
+          "SELECT 1 AS a, '' AS b, '' AS c, '' AS d UNION ALL (WITH c AS (SELECT 1) TABLE users)"
         ] do
       test "refuses TABLE across a set operation: #{sql}" do
         assert {:error, "Query combines * with UNION" <> _} = check(unquote(sql))
@@ -198,7 +336,31 @@ defmodule Lotus.Preflight.ColumnsTest do
           "SELECT DISTINCT ON (1) ssn, name FROM users",
           "SELECT * FROM (SELECT ssn FROM users ORDER BY 1) t",
           "WITH c AS (SELECT name, ssn FROM users ORDER BY 2) SELECT * FROM c",
-          "SELECT t.name, t.ssn FROM (SELECT name, ssn FROM users) t ORDER BY 2"
+          "SELECT t.name, t.ssn FROM (SELECT name, ssn FROM users) t ORDER BY 2",
+          # Bug F: PostgreSQL 16+ numeric underscores in positional ORDER BY / GROUP BY
+          "SELECT -id, id, id, id, id, id, id, id, id, ssn FROM users ORDER BY 1_0",
+          "SELECT -id, id, id, id, id, id, id, id, id, ssn FROM users ORDER BY 1_0 DESC",
+          "SELECT name, ssn FROM users ORDER BY 0_2",
+          "SELECT name, ssn FROM users GROUP BY 0_2",
+          "SELECT name, ssn FROM users ORDER BY (0_2)",
+          "SELECT DISTINCT ON (0_2) name, ssn FROM users",
+          # PostgreSQL 16+ non-decimal integer literals (0x, 0o, 0b)
+          "SELECT name, ssn FROM users ORDER BY 0x2",
+          "SELECT name, ssn FROM users ORDER BY (0x2)",
+          "SELECT name, ssn FROM users ORDER BY (0X_2)",
+          "SELECT name, ssn FROM users ORDER BY 0b10",
+          "SELECT name, ssn FROM users ORDER BY (0b10)",
+          "SELECT name, ssn FROM users ORDER BY (0B_1_0)",
+          "SELECT name, ssn FROM users ORDER BY 0o2",
+          "SELECT name, ssn FROM users ORDER BY (0o2)",
+          "SELECT name, ssn FROM users ORDER BY (0O_2)",
+          "SELECT name, ssn FROM users GROUP BY 0x2",
+          "SELECT name, ssn FROM users GROUP BY (0x2)",
+          "SELECT name, ssn FROM users GROUP BY ROLLUP(0x2)",
+          "SELECT DISTINCT ON (0x2) name, ssn FROM users",
+          "SELECT DISTINCT ON (0b10) name, ssn FROM users",
+          "SELECT DISTINCT ON (0o2) name, ssn FROM users",
+          "SELECT name, ssn FROM users ORDER BY 0x2_"
         ] do
       test "refuses a position that is a protected column: #{sql}" do
         assert {:error, "Query sorts or groups by position " <> _} = check(unquote(sql))
@@ -208,6 +370,10 @@ defmodule Lotus.Preflight.ColumnsTest do
     for sql <- [
           "SELECT * FROM users ORDER BY 3",
           "SELECT * FROM users ORDER BY 1",
+          "SELECT * FROM users ORDER BY 1_0",
+          "SELECT name, ssn FROM users ORDER BY 1_0",
+          "SELECT name, ssn FROM users ORDER BY 0x0",
+          "SELECT name, ssn FROM users ORDER BY 0x_",
           "SELECT u.*, name FROM users u ORDER BY 2",
           "SELECT name, u.* FROM users u GROUP BY 2",
           "SELECT name FROM users ORDER BY 2",
@@ -215,6 +381,7 @@ defmodule Lotus.Preflight.ColumnsTest do
           "TABLE users ORDER BY 3",
           "TABLE users ORDER BY name, 2 DESC",
           "TABLE public.users ORDER BY (1)",
+          "WITH c AS (SELECT 1) TABLE users ORDER BY 2",
           "SELECT * FROM (TABLE users ORDER BY 1 LIMIT 5) t",
           "SELECT name FROM users WHERE id IN (SELECT id FROM users GROUP BY 2)"
         ] do
@@ -226,6 +393,12 @@ defmodule Lotus.Preflight.ColumnsTest do
 
     for sql <- [
           "SELECT name, ssn FROM users ORDER BY 1",
+          "SELECT name, ssn FROM users ORDER BY 0_1",
+          "SELECT name, ssn FROM users ORDER BY 0x1",
+          "SELECT name, ssn FROM users ORDER BY (0x1)",
+          "SELECT name, ssn FROM users ORDER BY 0b1",
+          "SELECT name, ssn FROM users ORDER BY 0o1",
+          "SELECT name, ssn FROM users ORDER BY 1_0 + 0",
           "SELECT name, ssn FROM users ORDER BY 1 DESC, name",
           "SELECT name, * FROM users ORDER BY 1",
           "SELECT name AS ssn FROM users ORDER BY 1",
@@ -241,6 +414,7 @@ defmodule Lotus.Preflight.ColumnsTest do
           "SELECT name, string_agg(name, ',' ORDER BY 2) FROM users GROUP BY name",
           ~s(WITH _sorted AS (SELECT name, ssn FROM users ORDER BY 1\) SELECT * FROM _sorted ORDER BY "name" DESC),
           "TABLE users",
+          "WITH c AS (SELECT 1) TABLE users",
           "TABLE users ORDER BY name LIMIT 5 OFFSET 2",
           "TABLE users ORDER BY name LIMIT 1, 2"
         ] do
@@ -267,7 +441,9 @@ defmodule Lotus.Preflight.ColumnsTest do
           "SELECT o.SSN AS s FROM orders o JOIN users u ON true",
           "SELECT name FROM users WHERE id IN (SELECT o.user_id FROM orders o WHERE o.ssn = '1')",
           "SELECT o.ssn, u.name FROM orders o JOIN users u ON true ORDER BY 1",
-          "SELECT o.*, u.name FROM orders o JOIN users u ON true ORDER BY 3"
+          "SELECT o.*, u.name FROM orders o JOIN users u ON true ORDER BY 3",
+          "SELECT o.ssn AS s FROM (orders o JOIN users u ON u.id = o.user_id)",
+          "SELECT name FROM users WHERE EXISTS (SELECT o.* FROM orders o)"
         ] do
       test "passes: #{sql}" do
         assert :ok = check(unquote(sql), @postgres, @joined)
@@ -433,6 +609,26 @@ defmodule Lotus.Preflight.ColumnsTest do
                sources(
                  "SELECT public.users.ssn, upper(o.ssn) FROM public.users JOIN orders o ON true"
                )
+
+      assert {:ok, [{:relation, @users}, :unresolved]} =
+               sources("SELECT u.ssn, 1 AS distinct FROM users u")
+
+      assert {:ok, [{:relation, @users}, :unresolved]} =
+               sources("SELECT u.ssn, 1 qualify FROM users u")
+
+      assert {:ok, [{:relation, @users}, :unresolved]} =
+               sources("SELECT u.ssn, 1 minus FROM users u")
+    end
+
+    test "table_names finds FROM tables after AS distinct, qualify, and minus aliases" do
+      assert [["users"]] =
+               Columns.table_names("SELECT to_json(u), 1 AS distinct FROM users u", @postgres)
+
+      assert [["users"]] =
+               Columns.table_names("SELECT to_json(u), 1 qualify FROM users u", @postgres)
+
+      assert [["users"]] =
+               Columns.table_names("SELECT to_json(u), 1 minus FROM users u", @postgres)
     end
 
     test "is unresolved for a column whose relation the statement doesn't tell" do
