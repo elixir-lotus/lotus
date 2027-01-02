@@ -352,6 +352,7 @@ defmodule Lotus.Source.Adapters.EctoTest do
 
       for sql <- [
             "SET statement_timeout = 1",
+            "\vSET statement_timeout = 1",
             "set search_path = other",
             "RESET ALL",
             "LISTEN channel",
@@ -377,6 +378,7 @@ defmodule Lotus.Source.Adapters.EctoTest do
             "SELECT pg_catalog.set_config('search_path', 'other', false)",
             ~s(SELECT "set_config"('search_path', 'other', false\)),
             "SELECT set_config /* hi */ ('search_path', 'other', false)",
+            "SELECT set_config\v('a.b', 'c', false)",
             "SELECT pg_advisory_lock(42)",
             "SELECT pg_try_advisory_lock_shared(42)",
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity",
@@ -385,6 +387,8 @@ defmodule Lotus.Source.Adapters.EctoTest do
             "SELECT lo_export(1, '/tmp/x')",
             "SELECT pg_read_file('/etc/passwd')",
             "SELECT query_to_xml('SELECT * FROM secrets', true, false, '')",
+            "SELECT E'a'\n'\\'' AS a, table_to_xml('secrets', true, false, '') --'",
+            "SELECT E'a'\n'\\'' AS a, set_config('a.b', 'c', false) --'",
             "SELECT pg_notify('c', 'x')"
           ] do
         assert {:error, "Only read-only queries are allowed: " <> _} =
@@ -459,15 +463,91 @@ defmodule Lotus.Source.Adapters.EctoTest do
             ~S|SELECT u&"set_config"('a.b', 'c', false)|,
             ~S|SELECT pg_catalog.U&"set\005fconfig"('a.b', 'c', false)|,
             ~S|SELECT U&"set!005fconfig" UESCAPE '!'('a.b', 'c', false)|,
-            ~S|SELECT U&"pg\+00005fterminate_backend"(1)|
+            ~S|SELECT U&"table!005fto!005fxml" UESCAPE E'!'('api_keys', true, false, '')::text AS x|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE $$!$$('a.b', 'c', false)|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE $tag$!$tag$('a.b', 'c', false)|,
+            ~S|SELECT U&"set!005fconfig" /* c */ UESCAPE /* c */ '!'('a.b', 'c', false)|,
+            "SELECT U&\"set!005fconfig\"\vUESCAPE\vE'!'('a.b', 'c', false)",
+            "SELECT U&\"set!005fconfig\" /* c */\vUESCAPE /* c */\vE'!'('a.b', 'c', false)",
+            ~S|SELECT U&"pg!005fcatalog" UESCAPE '!'.U&"set!005fconfig" UESCAPE '!'('a.b', 'c', false)|,
+            ~S|SELECT U&"pg\+00005fterminate_backend"(1)|,
+            ~S|SELECT $$a$$U&"table\005fto\005fxml"('api_keys', true, false, '')::text|
           ] do
         assert {:error, "Only read-only queries are allowed: " <> _} =
                  Adapter.sanitize_query(adapter, Statement.new(sql), []),
                sql
       end
 
-      for sql <- [~S|SELECT U&"d\0061ta" FROM t|, ~S|SELECT U&"bad\zz"(1)|] do
+      for sql <- [
+            ~S|SELECT U&"set!005fconfig" UESCAPE ''('a.b', 'c', false)|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE '!!'('a.b', 'c', false)|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE E'\x21'('a.b', 'c', false)|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE E'\\'('a.b', 'c', false)|,
+            "SELECT U&\"set!005fconfig\" UESCAPE E'!'\n''('a.b', 'c', false)",
+            ~S|SELECT U&"set!005fconfig" UESCAPE U&'!'('a.b', 'c', false)|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE N'!'('a.b', 'c', false)|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE ''''('a.b', 'c', false)|,
+            "SELECT U&\"set!005fconfig\" UESCAPE ''\n'!'('a.b', 'c', false)",
+            "SELECT U&\"set!005fconfig\" UESCAPE '!'\n''('a.b', 'c', false)",
+            ~S|SELECT [[U&"set!005fconfig" UESCAPE ''('a.b', 'c', false)]]|
+          ] do
+        assert {:error, _} = Adapter.sanitize_query(adapter, Statement.new(sql), []), sql
+      end
+
+      for sql <- [
+            ~S|SELECT U&"d\0061ta" FROM t|,
+            ~S|SELECT U&"d!0061ta" UESCAPE E'!' FROM t|,
+            ~S|SELECT U&"bad\zz"(1)|,
+            ~S|SELECT U&"foo" AS uescape_col FROM t|,
+            ~S|SELECT U&"foo", uescape_fn(1)|,
+            ~S|SELECT U&"foo" FROM uescape_table|,
+            ~S|SELECT fooU&"table\005fto\005fxml"('api_keys', true, false, '')|,
+            ~S|SELECT $U&"table\005fto\005fxml"('api_keys', true, false, '')|
+          ] do
         assert :ok = Adapter.sanitize_query(adapter, Statement.new(sql), []), sql
+      end
+    end
+
+    test "postgres rejects denied calls immediately after dollar-quoted strings" do
+      adapter = Postgres.wrap("pg", Repo)
+
+      for sql <- [
+            ~S|SELECT U&"text" UESCAPE $$!$$E'\'' AS a, table_to_xml('api_keys', true, false, '')::text AS x --'|,
+            ~S|SELECT U&"text" UESCAPE $$!$$$$'$$ AS a, table_to_xml('api_keys', true, false, '')::text AS x --'|,
+            ~S|SELECT U&"text" UESCAPE $$!$$E'\'' AS a, set_config('app.tenant_id', '99', false) --'|
+          ] do
+        assert {:error, "Only read-only queries are allowed: " <> _} =
+                 Adapter.sanitize_query(adapter, Statement.new(sql), []),
+               sql
+      end
+    end
+
+    test "postgres rejects Unicode-escaped denied function after large whitespace padding" do
+      adapter = Postgres.wrap("pg", Repo)
+
+      sql =
+        "SELECT 1 AS a" <>
+          String.duplicate(" ", 5_000_000) <>
+          ~S|, U&"table\005fto\005fxml"('api_keys', true, false, '')::text AS x|
+
+      assert {:error, "Only read-only queries are allowed: table_to_xml() is not"} =
+               Adapter.sanitize_query(adapter, Statement.new(sql), [])
+    end
+
+    test "postgres refuses session changes hidden behind multiline escape strings or UESCAPE in read-write mode" do
+      adapter = Postgres.wrap("pg", Repo)
+      session = %{"app.tenant_id" => "42"}
+
+      for sql <- [
+            "SELECT E'a'\n'\\'' AS a, set_config('app.tenant_id', '99', false) --'",
+            ~S|SELECT U&"set!005fconfig" UESCAPE E'!'('app.tenant_id', '99', false)|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE $$!$$('app.tenant_id', '99', false)|,
+            ~S|SELECT U&"set!005fconfig" UESCAPE ''('app.tenant_id', '99', false)|,
+            ~S|SELECT U&"text" UESCAPE $$!$$E'\'' AS a, set_config('app.tenant_id', '99', false) --'|
+          ] do
+        statement = %{Statement.new(sql) | session: session}
+
+        assert {:error, _} = Adapter.sanitize_query(adapter, statement, read_only: false), sql
       end
     end
 

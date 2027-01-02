@@ -58,14 +58,89 @@ defmodule Lotus.Query.Tokenizer.DialectsTest do
       assert tokenize("E'a''b'", pg()) == [{:code, "E"}, {:string, "'a''b'"}]
     end
 
+    test "goes on, escapes included, in a next string after a line break" do
+      for gap <- ["\n", "\r", " \r\n\t ", " \v\f\n ", " -- it's {{x}}\n", "\n-- a\n  -- b\r\n"] do
+        tokens = tokenize("SELECT E'a'" <> gap <> "'\\' x '" <> gap <> "'\\'', y '", pg())
+
+        assert for({:string, raw} <- tokens, do: raw) == ["'a'", "'\\' x '", "'\\''", "'"]
+
+        assert Tokenizer.code(tokens) |> Enum.join() |> String.split() == [
+                 "SELECT",
+                 "E",
+                 ",",
+                 "y"
+               ]
+
+        assert Tokenizer.variables(tokens) == []
+      end
+
+      assert tokenize("SELECT E''\n'\\'' AS a, x --'", pg()) == [
+               {:code, "SELECT E"},
+               {:string, "''"},
+               {:code, "\n"},
+               {:string, "'\\''"},
+               {:code, " AS a, x "},
+               {:comment, "--'"}
+             ]
+    end
+
+    test "ends when no line break or something else comes before the next string" do
+      for gap <- [" ", "\t", " /* a\n */ ", "\n/* a */", "\n, ", "\n+", "\nE"] do
+        assert [{:code, "E"}, {:string, "'a'"} | _] = tokenize("E'a'" <> gap <> "'b'", pg())
+      end
+
+      assert code("E'a' '\\' , x", pg()) == "E  , x"
+      assert code("E'a'\n/* c */'\\' , x", pg()) == "E\n , x"
+
+      assert tokenize("E'a'\n-- b", pg()) == [
+               {:code, "E"},
+               {:string, "'a'"},
+               {:code, "\n"},
+               {:comment, "-- b"}
+             ]
+    end
+
+    test "a plain string takes no escapes after a line break either" do
+      assert code("'a'\n'\\' , x", pg()) == "\n , x"
+      assert code("E'a'\n'\\' , x", sqlite()) == "E\n , x"
+    end
+
     test "follows punctuation" do
       assert tokenize("(E'\\'')", pg()) == [{:code, "(E"}, {:string, "'\\''"}, {:code, ")"}]
+    end
+
+    test "recognizes an escape string immediately after a dollar-quoted string" do
+      assert tokenize("SELECT $$a$$E'\\'' AS a, x --'", pg()) == [
+               {:code, "SELECT "},
+               {:string, "$$a$$"},
+               {:code, "E"},
+               {:string, "'\\''"},
+               {:code, " AS a, x "},
+               {:comment, "--'"}
+             ]
+
+      assert tokenize("SELECT $t$a$t$E'\\'' AS a, x --'", pg()) == [
+               {:code, "SELECT "},
+               {:string, "$t$a$t$"},
+               {:code, "E"},
+               {:string, "'\\''"},
+               {:code, " AS a, x "},
+               {:comment, "--'"}
+             ]
     end
 
     test "an E that ends an identifier is not a prefix" do
       assert tokenize("SELECT nameE'a\\' , 1", pg()) == [
                {:code, "SELECT nameE"},
                {:string, "'a\\'"},
+               {:code, " , 1"}
+             ]
+
+      assert tokenize("SELECT $$a$$aE'\\' , 1", pg()) == [
+               {:code, "SELECT "},
+               {:string, "$$a$$"},
+               {:code, "aE"},
+               {:string, "'\\'"},
                {:code, " , 1"}
              ]
     end
@@ -153,6 +228,24 @@ defmodule Lotus.Query.Tokenizer.DialectsTest do
 
     test "the closing delimiter may follow identifier bytes" do
       assert tokenize("$a$x$a$ y", pg()) == [{:string, "$a$x$a$"}, {:code, " y"}]
+    end
+
+    test "recognizes adjacent dollar-quoted strings" do
+      assert tokenize("SELECT $$a$$$$'$$ AS a, x --'", pg()) == [
+               {:code, "SELECT "},
+               {:string, "$$a$$"},
+               {:string, "$$'$$"},
+               {:code, " AS a, x "},
+               {:comment, "--'"}
+             ]
+
+      assert tokenize("SELECT $a$x$a$$b$'$b$ AS a, x --'", pg()) == [
+               {:code, "SELECT "},
+               {:string, "$a$x$a$"},
+               {:string, "$b$'$b$"},
+               {:code, " AS a, x "},
+               {:comment, "--'"}
+             ]
     end
 
     test "positional parameters stay code" do
@@ -407,6 +500,12 @@ defmodule Lotus.Query.Tokenizer.DialectsTest do
       for text <- ["array[[1]]", "ARRAY [[1]]", "Array\n\t[[1]]", "x(ARRAY [[1,2]])"] do
         assert tokenize(text, pg()) == [{:code, text}]
       end
+
+      assert tokenize("SELECT /* c */ARRAY [[1]]", pg()) == [
+               {:code, "SELECT "},
+               {:comment, "/* c */"},
+               {:code, "ARRAY [[1]]"}
+             ]
     end
 
     test "deeper arrays are code" do
@@ -438,6 +537,21 @@ defmodule Lotus.Query.Tokenizer.DialectsTest do
                {:block, [{:code, "y"}]},
                {:variable, "v", "{{v}}"},
                {:block, [{:code, "z"}]}
+             ]
+    end
+
+    test "opens a block immediately after a dollar-quoted string or -- ARRAY comment" do
+      assert tokenize("SELECT $$a$$[[ AND 1=1 ]]", pg()) == [
+               {:code, "SELECT "},
+               {:string, "$$a$$"},
+               {:block, [{:code, " AND 1=1 "}]}
+             ]
+
+      assert tokenize("SELECT 1 -- ARRAY\n[[ AND 1=1 ]]", pg()) == [
+               {:code, "SELECT 1 "},
+               {:comment, "-- ARRAY"},
+               {:code, "\n"},
+               {:block, [{:code, " AND 1=1 "}]}
              ]
     end
 

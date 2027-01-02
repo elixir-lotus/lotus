@@ -39,6 +39,7 @@ defmodule Lotus.Preflight.ColumnsTest do
   describe "a protected column renamed, transformed or read elsewhere" do
     for sql <- [
           "SELECT ssn AS s FROM users",
+          "SELECT E'a'\n'\\'' AS a, ssn AS s FROM users --'",
           "SELECT ssn s FROM users",
           ~s(SELECT ssn AS "x" FROM users),
           ~s(SELECT "ssn" AS x FROM users),
