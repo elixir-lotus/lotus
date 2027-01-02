@@ -1598,15 +1598,14 @@ defmodule Lotus.Source.Adapters.Ecto do
   defp assert_no_side_effects(_dialect, _tokens, false = _read_only), do: :ok
 
   defp assert_no_side_effects(dialect, tokens, _read_only) do
-    tokens = unescape_names(tokens)
-    code = code_view(tokens)
-
-    with :ok <- assert_read_command(code, tokens) do
+    with {:ok, tokens} <- unescape_names(tokens),
+         code = code_view(tokens),
+         :ok <- assert_read_command(code, tokens) do
       assert_no_denied_function(code, dialect)
     end
   end
 
-  @command ~r/\A[\s(]*([A-Za-z_]+)(.*)\z/s
+  @command ~r/\A[ \t\v\f\n\r(]*([A-Za-z_]+)(.*)\z/s
 
   defp assert_read_command(code, tokens) do
     case Regex.run(@command, code) do
@@ -1661,17 +1660,20 @@ defmodule Lotus.Source.Adapters.Ecto do
        do: :ok
 
   defp assert_session_kept(tokens, _session, false) do
-    code = tokens |> unescape_names() |> code_view()
+    with {:ok, tokens} <- unescape_names(tokens) do
+      code = code_view(tokens)
 
-    command =
-      case Regex.run(@command, code) do
-        [_, command, _rest] -> String.downcase(command)
-        _ -> nil
-      end
+      command =
+        case Regex.run(@command, code) do
+          [_, command, _rest] -> String.downcase(command)
+          _ -> nil
+        end
 
-    if command in @session_commands or Regex.match?(denied_functions_regex(["set_config"]), code),
-      do: {:error, "A statement with session settings may not change settings"},
-      else: :ok
+      if command in @session_commands or
+           Regex.match?(denied_functions_regex(["set_config"]), code),
+         do: {:error, "A statement with session settings may not change settings"},
+         else: :ok
+    end
   end
 
   defp denied_functions_regex(names) do
@@ -1680,37 +1682,134 @@ defmodule Lotus.Source.Adapters.Ecto do
         name |> Regex.escape() |> String.replace("\\*", "\\w*")
       end)
 
-    Regex.compile!("(?<![\\w$])(#{alternatives})\\s*\\(", "i")
+    Regex.compile!("(?<![\\w$])(#{alternatives})[ \\t\\v\\f\\n\\r]*\\(", "i")
   end
 
   # PostgreSQL's `U&"..."` spells a name with Unicode escapes
   # (`U&"set\005fconfig"`, or with the escape character `UESCAPE` gives): the
-  # checks read the name it spells.
+  # checks read the name it spells. When `UESCAPE` follows and its escape
+  # character can't be unambiguously decoded as a single character, fail
+  # closed rather than falling back to `\`.
   defp unescape_names([{:code, raw}, {:identifier, quoted} | rest]) do
-    case Regex.run(~r/\A(.*?)(?<![\w$])[uU]&\z/s, raw) do
-      [_, before] ->
-        {escape, rest} = escape_character(rest)
-        name = quoted |> String.slice(1..-2//1) |> decode_escapes(escape)
-        [{:code, before}, {:identifier, ~s("#{name}")} | unescape_names(rest)]
+    case split_unicode_prefix(raw) do
+      {:ok, before} ->
+        with {:ok, escape, rest} <- escape_character(rest),
+             {:ok, rest} <- unescape_names(rest) do
+          name = quoted |> String.slice(1..-2//1) |> decode_escapes(escape)
+          {:ok, [{:code, before}, {:identifier, ~s("#{name}")} | rest]}
+        end
 
-      nil ->
-        [{:code, raw} | unescape_names([{:identifier, quoted} | rest])]
+      :error ->
+        with {:ok, rest} <- unescape_names([{:identifier, quoted} | rest]) do
+          {:ok, [{:code, raw} | rest]}
+        end
     end
   end
 
-  defp unescape_names([{:block, inner} | rest]),
-    do: [{:block, unescape_names(inner)} | unescape_names(rest)]
-
-  defp unescape_names([token | rest]), do: [token | unescape_names(rest)]
-  defp unescape_names([]), do: []
-
-  defp escape_character([{:code, code}, {:string, <<?', char::utf8, ?'>>} | rest]) do
-    if Regex.match?(~r/\A\s*UESCAPE\s*\z/i, code),
-      do: {<<char::utf8>>, [{:code, " "} | rest]},
-      else: {"\\", [{:code, code}, {:string, <<?', char::utf8, ?'>>} | rest]}
+  defp unescape_names([{:block, inner} | rest]) do
+    with {:ok, inner} <- unescape_names(inner),
+         {:ok, rest} <- unescape_names(rest) do
+      {:ok, [{:block, inner} | rest]}
+    end
   end
 
-  defp escape_character(rest), do: {"\\", rest}
+  defp unescape_names([token | rest]) do
+    with {:ok, rest} <- unescape_names(rest) do
+      {:ok, [token | rest]}
+    end
+  end
+
+  defp unescape_names([]), do: {:ok, []}
+
+  defp split_unicode_prefix(raw) do
+    size = byte_size(raw)
+
+    if size >= 2 and :binary.at(raw, size - 1) == ?& and
+         :binary.at(raw, size - 2) in [?u, ?U] and
+         (size == 2 or not ident_prefix_byte?(:binary.at(raw, size - 3))) do
+      {:ok, binary_part(raw, 0, size - 2)}
+    else
+      :error
+    end
+  end
+
+  defp ident_prefix_byte?(b)
+       when b in ?a..?z or b in ?A..?Z or b in ?0..?9 or b in [?_, ?$],
+       do: true
+
+  defp ident_prefix_byte?(_), do: false
+
+  @ascii_whitespace ~r/\A[ \t\v\f\n\r]*\z/
+
+  defp escape_character(tokens) do
+    case skip_trivia(tokens) do
+      [{:code, code} | rest] ->
+        case Regex.run(~r/\A[ \t\v\f\n\r]*UESCAPE(?![\w$])(.*)\z/is, code) do
+          [_, after_uescape] ->
+            after_tokens =
+              if after_uescape == "", do: rest, else: [{:code, after_uescape} | rest]
+
+            decode_uescape_literal(skip_trivia(after_tokens))
+
+          nil ->
+            {:ok, "\\", tokens}
+        end
+
+      _ ->
+        {:ok, "\\", tokens}
+    end
+  end
+
+  defp skip_trivia([{:comment, _} | rest]), do: skip_trivia(rest)
+
+  defp skip_trivia([{:code, raw} | rest]) do
+    if Regex.match?(@ascii_whitespace, raw), do: skip_trivia(rest), else: [{:code, raw} | rest]
+  end
+
+  defp skip_trivia(tokens), do: tokens
+
+  defp decode_uescape_literal([{:string, <<?', char::utf8, ?'>>} | rest]) do
+    if continued_string?(rest, false),
+      do: {:error, "Query has an unreadable UESCAPE clause"},
+      else: {:ok, <<char::utf8>>, [{:code, " "} | rest]}
+  end
+
+  defp decode_uescape_literal([{:string, <<?$, _::binary>> = raw} | rest]) do
+    case decode_dollar_quoted_char(raw) do
+      {:ok, char} -> {:ok, char, [{:code, " "} | rest]}
+      :error -> {:error, "Query has an unreadable UESCAPE clause"}
+    end
+  end
+
+  defp decode_uescape_literal([{:code, prefix}, {:string, <<?', char::utf8, ?'>>} | rest])
+       when char != ?\\ do
+    if Regex.match?(~r/\A[ \t\v\f\n\r]*[Ee]\z/, prefix) and not continued_string?(rest, false),
+      do: {:ok, <<char::utf8>>, [{:code, " "} | rest]},
+      else: {:error, "Query has an unreadable UESCAPE clause"}
+  end
+
+  defp decode_uescape_literal(_tokens), do: {:error, "Query has an unreadable UESCAPE clause"}
+
+  defp decode_dollar_quoted_char(raw) do
+    case Regex.run(~r/\A(\$[^$]*\$)(.*)\1\z/s, raw) do
+      [_, _tag, <<char::utf8>>] -> {:ok, <<char::utf8>>}
+      _ -> :error
+    end
+  end
+
+  defp continued_string?([{:code, raw} | rest], line_break?) do
+    if Regex.match?(@ascii_whitespace, raw) do
+      continued_string?(rest, line_break? or String.contains?(raw, ["\n", "\r"]))
+    else
+      false
+    end
+  end
+
+  defp continued_string?([{:comment, "--" <> _} | rest], line_break?),
+    do: continued_string?(rest, line_break?)
+
+  defp continued_string?([{:string, "'" <> _} | _rest], true), do: true
+  defp continued_string?(_tokens, _line_break?), do: false
 
   defp decode_escapes(name, escape) do
     size = byte_size(escape)
