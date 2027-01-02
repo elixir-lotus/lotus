@@ -861,15 +861,23 @@ SELECT upper(ssn) FROM users                  -- refused: wrapped
 SELECT ssn::int FROM users                    -- refused (its error would echo the value)
 SELECT name FROM users WHERE ssn = '123'      -- refused: read outside the select list
 SELECT to_json(u) FROM users u                -- refused: a whole row
+SELECT u.to_json FROM users u                 -- refused: a whole row (PostgreSQL attribute notation)
 SELECT * FROM users AS u(a, b)                -- refused: a column alias list
 SELECT name FROM a UNION SELECT * FROM users  -- refused: * across a set operation
 ```
 
 Filtering or sorting on a protected column is refused too, since the
-filter reads its values. The check reads the statement's tokens and fails
-closed: whatever it can't prove keeps the name is refused. It can't see
-inside the database, so a view or function that renames a protected
-column gets past it; keep such columns from the role Lotus connects as.
+filter reads its values. On PostgreSQL, qualified names matching row
+functions (such as `t.min` or `t.max`) are refused because PostgreSQL can
+invoke them as attribute notation on a whole row — write them without a
+qualifier or alias them with `AS`. Subqueries whose columns don't reach the
+result (such as `EXISTS (SELECT * FROM users)`) are also refused — write
+`EXISTS (SELECT 1 FROM users)` instead.
+
+The check reads the statement's tokens and fails closed: whatever it can't
+prove keeps the name is refused. It can't see inside the database, so a
+view or function that renames a protected column gets past it; keep such
+columns from the role Lotus connects as.
 
 ### Examples
 

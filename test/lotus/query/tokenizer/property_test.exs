@@ -15,7 +15,7 @@ defmodule Lotus.Query.Tokenizer.Reference do
 
   # An unclosed `[[` is plain code: rerun with those openers disabled.
   defp run(text, bytes, profile, disabled) do
-    initial = %{i: 0, start: 0, acc: [], depth: 0, stack: []}
+    initial = %{i: 0, start: 0, acc: [], depth: 0, stack: [], continued_at: nil}
 
     case walk(text, bytes, profile, disabled, initial) do
       {:ok, tokens} -> tokens
@@ -106,32 +106,58 @@ defmodule Lotus.Query.Tokenizer.Reference do
         block_comment(text, b, p, st)
 
       quote = Enum.find(p.string_quotes, &starts?(b, i, &1)) ->
-        escapes? = escapes?(b, p, i, quote)
-        region(text, st, :string, i, quoted_end(b, i + 1, :binary.first(quote), escapes?))
+        string_region(text, b, p, st, quote)
 
       quote = Enum.find(p.identifier_quotes -- ["["], &starts?(b, i, &1)) ->
         region(text, st, :identifier, i, quoted_end(b, i + 1, :binary.first(quote), false))
 
-      tag_end = dollar_tag_end(b, p, i) ->
-        delimiter = binary_part(text, i, tag_end - i)
-        found = find(b, tag_end, fn j -> starts?(b, j, delimiter) end)
-        stop = if found, do: found + byte_size(delimiter), else: tuple_size(b)
-        region(text, st, :string, i, stop)
+      tag_end = dollar_tag_end(b, p, i, st.start) ->
+        dollar_region(text, b, st, tag_end)
 
       true ->
         %{st | i: i + 1}
     end
   end
 
+  defp string_region(text, b, p, %{i: i} = st, quote) do
+    continued? = quote == "'" and i == st.continued_at
+    escapes? = continued? or escapes?(b, p, i, st.start, quote)
+    stop = quoted_end(b, i + 1, :binary.first(quote), escapes?)
+
+    next =
+      if p.escape_string_prefix? and quote == "'" and escapes?, do: continuation(text, stop)
+
+    region(text, %{st | continued_at: next}, :string, i, stop)
+  end
+
+  defp dollar_region(text, b, %{i: i} = st, tag_end) do
+    delimiter = binary_part(text, i, tag_end - i)
+    found = find(b, tag_end, fn j -> starts?(b, j, delimiter) end)
+    stop = if found, do: found + byte_size(delimiter), else: tuple_size(b)
+    region(text, st, :string, i, stop)
+  end
+
   defp brackets?(p), do: p.bracket_identifiers? or "[" in p.identifier_quotes
 
   defp block_comment?(b, p, i), do: p.block_comments? and starts?(b, i, "/*")
 
-  defp escapes?(_b, %{backslash_escapes?: true}, _i, _quote), do: true
+  defp escapes?(_b, %{backslash_escapes?: true}, _i, _start, _quote), do: true
 
-  defp escapes?(b, p, i, quote) do
-    p.escape_string_prefix? and quote == "'" and at(b, i - 1) in [?E, ?e] and
-      not ident?(at(b, i - 2))
+  defp escapes?(b, p, i, start, quote) do
+    p.escape_string_prefix? and quote == "'" and i > start and at(b, i - 1) in [?E, ?e] and
+      (i - 1 == start or not ident?(at(b, i - 2)))
+  end
+
+  # Where a PostgreSQL escape string goes on after a line break.
+  defp continuation(text, stop) do
+    rest = binary_part(text, stop, byte_size(text) - stop)
+
+    with [gap] <- Regex.run(~r/\A(?:[ \t\n\r\f\v]|--[^\n\r]*[\n\r])*(?=')/, rest),
+         true <- gap =~ ~r/[\n\r]/ do
+      stop + byte_size(gap)
+    else
+      _ -> nil
+    end
   end
 
   defp line_comment(text, b, p, %{i: i} = st, marker) do
@@ -185,13 +211,13 @@ defmodule Lotus.Query.Tokenizer.Reference do
 
   # The offset after the `$` that closes the tag of a dollar quote at `i`,
   # or nil when no dollar quote starts at `i`.
-  defp dollar_tag_end(_b, %{dollar_quotes?: false}, _i), do: nil
+  defp dollar_tag_end(_b, %{dollar_quotes?: false}, _i, _start), do: nil
 
-  defp dollar_tag_end(b, _p, i) do
+  defp dollar_tag_end(b, _p, i, start) do
     stop = find(b, i + 1, fn j -> not tag_byte?(at(b, j)) end)
 
     cond do
-      at(b, i) != ?$ or ident?(at(b, i - 1)) -> nil
+      at(b, i) != ?$ or (i > start and ident?(at(b, i - 1))) -> nil
       stop == nil or at(b, stop) != ?$ -> nil
       stop == i + 1 -> stop + 1
       at(b, i + 1) in ?0..?9 -> nil
@@ -210,32 +236,33 @@ defmodule Lotus.Query.Tokenizer.Reference do
     end
   end
 
-  defp block_opener?(b, i) do
-    word_end = back_over_whitespace(b, i)
+  defp block_opener?(b, i, start) do
+    word_end = back_over_whitespace(b, i, start)
 
     after_array? =
-      word_end >= 5 and
+      word_end - start >= 5 and
         String.downcase(List.to_string(for j <- (word_end - 5)..(word_end - 1), do: at(b, j))) ==
-          "array" and not ident?(at(b, word_end - 6))
+          "array" and (word_end - 5 == start or not ident?(at(b, word_end - 6)))
 
-    not ident?(at(b, i - 1)) and not after_array?
+    not (i > start and ident?(at(b, i - 1))) and not after_array?
   end
 
   defp opens_block?(b, p, st, i),
-    do: (st.depth == 0 and block_opener?(b, i)) or (p.json_blocks? and after_value?(b, i))
+    do:
+      (st.depth == 0 and block_opener?(b, i, st.start)) or (p.json_blocks? and after_value?(b, i))
 
   # JSON: the byte before the `[[`, whitespace aside, ends a value.
   defp after_value?(b, i) do
-    j = back_over_whitespace(b, i)
+    j = back_over_whitespace(b, i, 0)
 
     j > 0 and
       (at(b, j - 1) in [?}, ?], ?"] or at(b, j - 1) in ?0..?9 or at(b, j - 1) in ?a..?z or
          at(b, j - 1) in ?A..?Z)
   end
 
-  defp back_over_whitespace(b, i) do
-    if i > 0 and at(b, i - 1) in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v],
-      do: back_over_whitespace(b, i - 1),
+  defp back_over_whitespace(b, i, min_i) do
+    if i > min_i and at(b, i - 1) in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v],
+      do: back_over_whitespace(b, i - 1, min_i),
       else: i
   end
 
@@ -339,10 +366,14 @@ defmodule Lotus.Query.Tokenizer.PropertyTest do
          "/*M!",
          "/*+",
          "$$",
+         "$$a$$",
+         "$$a$$E'",
+         "$$a$$$$",
          "$t$",
          "$é$",
          "''",
          "E'",
+         "E'a'\n'",
          "U&'",
          "ARRAY",
          "array ",

@@ -305,14 +305,49 @@ defmodule Lotus.Preflight.ColumnsPropertyTest do
   for file <- @corpus_files, do: @external_resource(file)
 
   # Before, a sort by position passed, and so did `TABLE t` in a set
-  # operation and a NATURAL join; now they may be refused. Those are the
-  # only differences between the two checks over `users` alone: a qualifier
-  # can only resolve to `users` then, whose `ssn` is protected either way.
+  # operation, a NATURAL join, attribute-notation calls, `*` in subqueries
+  # whose columns don't reach the result, `*` after `)`, and whole-row
+  # references to relations after `JOIN ... ON ...,`, in parenthesized joins,
+  # or after `IS [NOT] DISTINCT FROM` / `AS <keyword>`; now they may be
+  # refused. Those are the only differences between the two checks over
+  # `users` alone: a qualifier can only resolve to `users` then, whose `ssn`
+  # is protected either way.
   defp agree?(_sql, _old, {:error, "Query sorts or groups by position " <> _}), do: true
   defp agree?(_sql, _old, {:error, "Query joins with NATURAL " <> _}), do: true
 
+  # Before, a function called on a row in attribute notation passed.
+  defp agree?(_sql, _old, {:error, "Query reads ." <> _}), do: true
+
+  # Before, `*` or `TABLE` in a subquery whose columns don't reach the result passed.
+  defp agree?(_sql, _old, {:error, "Query uses * inside a subquery" <> _}), do: true
+
   defp agree?(sql, old, {:error, "Query combines * with UNION" <> _} = new),
-    do: old == new or sql =~ ~r/table/i
+    do: old == new or sql =~ ~r/table|\)/i
+
+  defp agree?(sql, old, {:error, "Query reads whole rows of " <> _} = new),
+    do: old == new or sql =~ ~r/\b(on|using|as|distinct|having|qualify|minus)\b|\(/i
+
+  # Before, a keyword after AS (e.g. `AS WITH`) changed the clause, and
+  # `TABLE` after `WITH` stayed in `:with` instead of transitioning to `:table`.
+  defp agree?(sql, :ok, {:error, "Query uses protected column " <> _}),
+    do:
+      sql =~
+        ~r/\bas\s+(with|from|select|where|having|qualify|order|group|union|intersect|except|minus)\b/i or
+        sql =~ ~r/\bwith\b[\s\S]*table\b/i
+
+  # Before, bare alias `minus` was treated as a set operation, refusing a bare
+  # protected column in the same select list.
+  defp agree?(sql, {:error, "Query uses protected column " <> _}, :ok),
+    do: sql =~ ~r/\bminus\b/i
+
+  # Before, `t.*` after `)` (e.g. `DISTINCT ON (id) u.*`) wasn't seen as a
+  # select item and fell through to the whole-row error, and `AS <keyword>`
+  # (e.g. `AS WITH`) changed clauses and registered spurious relations.
+  defp agree?(sql, {:error, "Query reads whole rows of " <> _}, :ok),
+    do:
+      sql =~ ~r/\)\s*\w+\.\*/i or
+        sql =~
+          ~r/\bas\s+(with|from|select|where|having|qualify|order|group|union|intersect|except|minus)\b/i
 
   defp agree?(_sql, old, new), do: old == new
 
@@ -327,15 +362,25 @@ defmodule Lotus.Preflight.ColumnsPropertyTest do
       assert agree?(sql, old, new), "#{sql}\nold: #{inspect(old)}\nnew: #{inspect(new)}"
 
       # The old reader took a name for a CTE wherever one of that name was
-      # defined; the new one only where the CTE is in scope, so it finds the
-      # same tables and, where a CTE elsewhere shares a table's name, that
-      # table too.
+      # defined, and missed tables after `JOIN ... ON ...,`, inside
+      # parenthesized joins, or after `IS [NOT] DISTINCT FROM` / `AS <keyword>`;
+      # the new one finds those too.
       new_tables = Columns.table_names(sql, profile)
       old_tables = OldColumns.table_names(sql, profile)
-      assert old_tables -- new_tables == [], sql
 
-      for [name] <- new_tables -- old_tables,
-          do: assert(sql =~ cte_name(name), sql)
+      # The old reader mistook `FROM` in `IS [NOT] DISTINCT FROM` or after `AS`
+      # for the start of the FROM clause, producing spurious table names there.
+      for _path <- old_tables -- new_tables do
+        assert sql =~ ~r/\b(distinct\s+from|as\s+(from|select))\b/i, sql
+      end
+
+      for path <- new_tables -- old_tables do
+        name = List.last(path)
+
+        assert sql =~ cte_name(name) or
+                 sql =~ ~r/\b(on|using|as|distinct|having|qualify|minus)\b|\(/i,
+               sql
+      end
     end
   end
 

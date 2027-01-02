@@ -43,7 +43,10 @@ defmodule Lotus.Query.Tokenizer do
       backslash escapes the next byte even though plain strings have no
       escapes. The `E` is standalone when the byte before it is not an
       identifier character, so `nameE'x'` is not an escape string. The
-      prefix stays in the preceding code token. Other prefixes (`U&'...'`,
+      prefix stays in the preceding code token. PostgreSQL goes on with the
+      string in a next `'...'` when only whitespace and `--` comments, with
+      at least one line break, stand between them: that one is a token of
+      its own, and takes the same escapes. Other prefixes (`U&'...'`,
       `N'...'`, `X'...'`, `B'...'`, MySQL's `_utf8mb4'...'`) need nothing
       special: the literal is an ordinary string after the prefix.
     * **Quoted identifiers.** Each of the profile's `identifier_quotes` opens
@@ -380,7 +383,9 @@ defmodule Lotus.Query.Tokenizer do
     :dash_space,
     :executable,
     :brackets,
-    :json_blocks
+    :json_blocks,
+    # Where a `'` goes on with the escape string before it.
+    :continued_at
   ])
 
   defp context(text, %Profile{} = profile) do
@@ -585,7 +590,7 @@ defmodule Lotus.Query.Tokenizer do
     escapes? =
       escapes? or
         (kind == :string and quote == "'" and ctx(ctx, :escape_prefix) and
-           escape_prefixed?(ctx, at))
+           (escape_prefixed?(ctx, at, start) or at == ctx(ctx, :continued_at)))
 
     frame = {kind, at, start, state}
 
@@ -629,7 +634,7 @@ defmodule Lotus.Query.Tokenizer do
     do: block_comment(bin, at + 2, ctx, {:comment, at, start, state})
 
   defp step(bin, :dollar, at, ctx, start, state) do
-    if ident_byte?(byte_at(ctx, at - 1)),
+    if at > start and ident_byte?(byte_at(ctx, at - 1)),
       do: resume(bin, at + 1, ctx, start, state),
       else: dollar_tag(bin, at + 1, ctx, {:string, at, start, state})
   end
@@ -646,7 +651,7 @@ defmodule Lotus.Query.Tokenizer do
       match?([^at | _], disabled) ->
         resume(rest, at + 2, ctx, start, {acc, stack, depth, tl(disabled)})
 
-      (depth == 0 and block_opener?(ctx, at)) or after_json_value?(ctx, at) ->
+      (depth == 0 and block_opener?(ctx, at, start)) or after_json_value?(ctx, at) ->
         frame = {flush(ctx, start, at, acc), depth, at}
         resume(rest, at + 2, ctx, at + 2, {[], [frame | stack], 0, disabled})
 
@@ -713,6 +718,9 @@ defmodule Lotus.Query.Tokenizer do
   defp quoted(<<byte, byte, rest::binary>>, pos, byte, escapes?, ctx, frame),
     do: quoted(rest, pos + 2, byte, escapes?, ctx, frame)
 
+  defp quoted(<<?', rest::binary>>, pos, ?', true, ctx(escape_prefix: true) = ctx, frame),
+    do: close(rest, pos + 1, ctx(ctx, continued_at: continuation(rest, pos + 1, false)), frame)
+
   defp quoted(<<byte, rest::binary>>, pos, byte, _escapes?, ctx, frame),
     do: close(rest, pos + 1, ctx, frame)
 
@@ -723,6 +731,29 @@ defmodule Lotus.Query.Tokenizer do
     do: quoted(rest, pos + 1, quote, escapes?, ctx, frame)
 
   defp quoted(<<>>, pos, _quote, _escapes?, ctx, frame), do: close(<<>>, pos, ctx, frame)
+
+  # The offset of the `'` that goes on with an escape string after a line
+  # break (`E'a'\n'b'`), or nil when the string has ended.
+  defp continuation(<<?', _::binary>>, pos, true), do: pos
+
+  defp continuation(<<byte, rest::binary>>, pos, _line_break?) when byte in [?\n, ?\r],
+    do: continuation(rest, pos + 1, true)
+
+  defp continuation(<<byte, rest::binary>>, pos, line_break?) when byte in [?\s, ?\t, ?\v, ?\f],
+    do: continuation(rest, pos + 1, line_break?)
+
+  defp continuation(<<"--", rest::binary>>, pos, line_break?),
+    do: comment_line(rest, pos + 2, line_break?)
+
+  defp continuation(_bin, _pos, _line_break?), do: nil
+
+  defp comment_line(<<byte, _::binary>> = bin, pos, line_break?) when byte in [?\n, ?\r],
+    do: continuation(bin, pos, line_break?)
+
+  defp comment_line(<<_, rest::binary>>, pos, line_break?),
+    do: comment_line(rest, pos + 1, line_break?)
+
+  defp comment_line(<<>>, _pos, _line_break?), do: nil
 
   # A quote of more than one byte, from a hand-built profile.
   defp quoted_wide(
@@ -837,13 +868,16 @@ defmodule Lotus.Query.Tokenizer do
   defp ident_byte?(byte) when is_integer(byte) and is_ident_byte(byte), do: true
   defp ident_byte?(_byte), do: false
 
-  # The `'` at `at` directly follows a standalone `E` or `e`.
-  defp escape_prefixed?(ctx, at) do
-    byte_at(ctx, at - 1) in [?E, ?e] and not ident_byte?(byte_at(ctx, at - 2))
+  # The `'` at `at` directly follows a standalone `E` or `e` within the
+  # current code run.
+  defp escape_prefixed?(ctx, at, start) do
+    at > start and byte_at(ctx, at - 1) in [?E, ?e] and
+      (at - 1 == start or not ident_byte?(byte_at(ctx, at - 2)))
   end
 
-  defp block_opener?(ctx, at) do
-    not ident_byte?(byte_at(ctx, at - 1)) and not after_array_keyword?(ctx, at)
+  defp block_opener?(ctx, at, start) do
+    not (at > start and ident_byte?(byte_at(ctx, at - 1))) and
+      not after_array_keyword?(ctx, at, start)
   end
 
   # With `json_blocks?`, the code before `at`, whitespace aside, ends a JSON
@@ -852,7 +886,7 @@ defmodule Lotus.Query.Tokenizer do
   # `:` or `{` it may start a nested array (`[[1, 2], [3, 4]]`), and the
   # rule above decides.
   defp after_json_value?(ctx(json_blocks: true, text: text), at) do
-    case skip_whitespace_back(text, at) do
+    case skip_whitespace_back(text, at, 0) do
       0 -> false
       pos -> json_value_end?(:binary.at(text, pos - 1))
     end
@@ -865,12 +899,12 @@ defmodule Lotus.Query.Tokenizer do
   defp json_value_end?(_byte), do: false
 
   # The keyword `ARRAY`, in any case and as a whole word, then only
-  # whitespace before `at`.
-  defp after_array_keyword?(ctx(text: text) = ctx, at) do
-    word_end = skip_whitespace_back(text, at)
+  # whitespace before `at`, bounded to the current code run starting at `start`.
+  defp after_array_keyword?(ctx(text: text) = ctx, at, start) do
+    word_end = skip_whitespace_back(text, at, start)
 
-    word_end >= 5 and array_word?(binary_part(text, word_end - 5, 5)) and
-      not ident_byte?(byte_at(ctx, word_end - 6))
+    word_end - start >= 5 and array_word?(binary_part(text, word_end - 5, 5)) and
+      (word_end - 5 == start or not ident_byte?(byte_at(ctx, word_end - 6)))
   end
 
   defp array_word?(<<a, r1, r2, a2, y>>) do
@@ -878,11 +912,11 @@ defmodule Lotus.Query.Tokenizer do
       Bitwise.bor(a2, 32) == ?a and Bitwise.bor(y, 32) == ?y
   end
 
-  defp skip_whitespace_back(text, pos) when pos > 0 do
+  defp skip_whitespace_back(text, pos, min_pos) when pos > min_pos do
     if :binary.at(text, pos - 1) in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v],
-      do: skip_whitespace_back(text, pos - 1),
+      do: skip_whitespace_back(text, pos - 1, min_pos),
       else: pos
   end
 
-  defp skip_whitespace_back(_text, pos), do: pos
+  defp skip_whitespace_back(_text, pos, _min_pos), do: pos
 end

@@ -39,6 +39,8 @@ defmodule Lotus.Query.Tokenizer.Profile do
     * `:json_blocks?` — a `[[` right after the end of a JSON value (`}`,
       `]`, `"`, a digit or a letter, whitespace between) opens a block even
       inside an array, as in `[{...} [[, {...}]]]` (JSON languages)
+    * `:attribute_calls?` — `rel.f` calls the function `f` on the row of
+      `rel` when it has no such column, as `f(rel)` does (PostgreSQL)
 
   The built-in profiles assume each engine's default settings: PostgreSQL
   with `standard_conforming_strings` on, MySQL without `ANSI_QUOTES` or
@@ -58,6 +60,7 @@ defmodule Lotus.Query.Tokenizer.Profile do
           dash_comment_needs_space?: boolean(),
           executable_comments?: boolean(),
           line_comment_ends_at_cr?: boolean(),
+          attribute_calls?: boolean(),
           json_blocks?: boolean()
         }
 
@@ -73,6 +76,7 @@ defmodule Lotus.Query.Tokenizer.Profile do
             dash_comment_needs_space?: false,
             executable_comments?: false,
             line_comment_ends_at_cr?: false,
+            attribute_calls?: false,
             json_blocks?: false
 
   @doc """
@@ -89,7 +93,8 @@ defmodule Lotus.Query.Tokenizer.Profile do
       dollar_quotes?: true,
       nested_block_comments?: true,
       escape_string_prefix?: true,
-      line_comment_ends_at_cr?: true
+      line_comment_ends_at_cr?: true,
+      attribute_calls?: true
     }
   end
 

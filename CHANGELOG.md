@@ -1,5 +1,35 @@
 # Changelog
 
+## [2.0.1] - 2027-01-02
+
+### Security
+
+- **PostgreSQL: refuse row-reading functions in attribute notation (`GHSA-57jh-39fx-jrhx`).**
+  PostgreSQL lets a single-argument function on a row be called with dot
+  notation (`SELECT u.to_json FROM users u`), which bypassed the whole-row
+  check in `Lotus.Preflight.Columns` and returned protected columns in clear
+  text. Lotus now refuses qualified calls to PostgreSQL row-reading functions
+  and aggregates (`to_json`, `to_jsonb`, `row_to_json`, `array_agg`, `record`,
+  PostGIS `st_as*`, and others) whenever a column policy applies. This release
+  also closes six related column-preflight bypasses (comma joins after
+  `JOIN ... ON`, parenthesized joins, `IS [NOT] DISTINCT FROM` and keyword
+  aliases before `FROM`, `*` after `DISTINCT ON (...)`, `*` / `TABLE` inside
+  row-comparison subqueries, and PostgreSQL 16+ underscore and non-decimal
+  integer literals in positional `ORDER BY` / `GROUP BY`). Reported by Tyler
+  Graves (@NotACop38).
+
+- **PostgreSQL: handle multiline `E'...'` escape-string continuation and fail
+  closed on unreadable `UESCAPE` clauses (`GHSA-j27v-5jq5-hx64`).**
+  PostgreSQL continues an `E'...'` escape string into a following `'...'`
+  literal separated by whitespace and `--` comments containing a newline;
+  `Lotus.Query.Tokenizer` now tracks this continuation and bounds cross-token
+  lookbehinds so subsequent SQL cannot be hidden from preflight or read-only
+  checks. `Lotus.Source.Adapters.Ecto` now skips comments and ASCII vertical
+  tabs around `UESCAPE`, decodes `'c'`, `E'c'`, and `$tag$c$tag$` escape
+  literals, fails closed on unreadable `UESCAPE` clauses, and replaces the
+  `U&` prefix regex with O(1) tail byte-slicing to avoid regex match-limit
+  bypasses on long statements. Reported by Tyler Graves (@NotACop38).
+
 ## [2.0.0] - 2026-12-14
 
 Lotus 2.0 runs on a schedule. A schedule runs a saved query or a dashboard on a
