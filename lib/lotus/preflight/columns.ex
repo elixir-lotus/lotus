@@ -16,13 +16,19 @@ defmodule Lotus.Preflight.Columns do
   users) t`, the shape filters, sorts and pagination wrap a statement in). When a statement
   touches a relation with a protected column, it also may not:
 
-    * refer to a whole row (`SELECT u`, `to_json(u)`, `row(u.*)`);
+    * refer to a whole row (`SELECT u`, `to_json(u)`, `row(u.*)`), which on
+      PostgreSQL `u.to_json` does too: it is `to_json(u)` in attribute
+      notation, so a qualified name that spells one of the functions that
+      show a row is refused, a column of that name included;
     * rename columns with a column alias list (`AS t(a, b)`,
       `WITH c(a, b) AS ...`);
     * join with `NATURAL`, which compares every column the two sides share
       by name, none of them written in the statement;
     * combine `*` or `TABLE t` with `UNION`, `INTERSECT` or `EXCEPT`, whose
       result takes the first branch's column names;
+    * expand `*` or `TABLE t` in a subquery whose columns don't reach the
+      result (such as row comparisons or `EXISTS (SELECT * FROM ...)` —
+      write `EXISTS (SELECT 1 FROM ...)` instead);
     * sort or group by the position of a protected column (`SELECT ssn ...
       ORDER BY 1`, also in `GROUP BY`, `DISTINCT ON`, `ROLLUP`, `CUBE` and
       `GROUPING SETS`), which reveals how its values order or repeat, or by a
@@ -68,17 +74,38 @@ defmodule Lotus.Preflight.Columns do
   @select_starts [{:kw, "select"}, {:kw, "distinct"}, {:kw, "all"}, ","]
   @item_ends [",", {:kw, "from"}, :eof]
   @clause_ends ~w(where having limit offset fetch window qualify returning)
+  @post_from_clauses ~w(having qualify)
+  @after_from_clauses [:from, :join_cond, :group, :other]
   @set_ops ~w(union intersect except minus)
+  @set_op_starts [
+    {:kw, "select"},
+    {:kw, "table"},
+    {:kw, "values"},
+    {:kw, "with"},
+    {:kw, "all"},
+    {:kw, "distinct"},
+    "("
+  ]
   @query_clauses [:select, :from, :join_cond, :order, :group, :other]
 
   # The clauses whose whole integer items name a select item.
   @position_clauses [:order, :group, :table_order]
-  @table_starts [{:kw, "from"}, {:kw, "join"}, ",", {:kw, "lateral"}, {:kw, "only"}]
+  @table_starts [{:kw, "from"}, {:kw, "join"}, ",", {:kw, "lateral"}, {:kw, "only"}, "("]
 
   # Functions in FROM whose rows are a number or a time, never a table's
   # row: their alias is no whole-row reference. Their arguments are checked
   # as anything else is.
   @scalar_functions ~w(generate_series generate_subscripts)
+
+  # PostgreSQL's functions and aggregates that take a row as their only
+  # argument and show what is in it, with those of its bundled extensions and
+  # of PostGIS, and the cast to `record`: after a dot each reads the whole
+  # row of what stands before it (`u.to_json` is `to_json(u)`).
+  @row_attributes ~w(any_value array_agg concat error_on_null hash_record hstore json_agg
+                     json_agg_strict json_build_array jsonb_agg jsonb_agg_strict
+                     jsonb_build_array max min pg_column_size quote_literal quote_nullable
+                     record record_out record_send row_to_json st_asflatgeobuf
+                     st_asgeobuf st_asgeojson st_asmvt to_json to_jsonb)
 
   # What may follow a whole ORDER BY item.
   @sort_item_ends [",", ")", ";", :eof, {:kw, "limit"}, {:kw, "offset"}, {:kw, "fetch"}]
@@ -119,7 +146,7 @@ defmodule Lotus.Preflight.Columns do
     rels = Relations.to_list(relations)
 
     if Matcher.restricts_columns?(matcher, rels) do
-      with {:ok, _sources} <- sql |> lex(profile) |> annotate() |> verify(matcher, rels),
+      with {:ok, _sources} <- sql |> lex(profile) |> annotate() |> verify(matcher, rels, profile),
            do: :ok
     else
       :ok
@@ -151,7 +178,7 @@ defmodule Lotus.Preflight.Columns do
     lexemes = lex(sql, profile)
 
     if Matcher.restricts_columns?(matcher, rels) do
-      with {:ok, sources} <- lexemes |> annotate() |> verify(matcher, rels),
+      with {:ok, sources} <- lexemes |> annotate() |> verify(matcher, rels, profile),
            do: {:ok, through_wrappers(lexemes, rels, sources)}
     else
       {:ok, unchecked_sources(lexemes, rels)}
@@ -433,11 +460,24 @@ defmodule Lotus.Preflight.Columns do
     lex_code(rest, [word(word, upper?, ascii?) | acc])
   end
 
-  defp lex_code(<<c, _::binary>> = code, acc) when c in ?0..?9 do
-    {size, int?} = number_size(code, digits_size(code, 1))
-    <<number::binary-size(^size), rest::binary>> = code
-    lex_code(rest, [if(int?, do: {:int, number}, else: :lit) | acc])
+  defp lex_code(<<?0, prefix, _::binary>> = code, acc)
+       when prefix in [?x, ?X, ?o, ?O, ?b, ?B] do
+    base = radix(prefix)
+
+    case radix_digits_size(code, 2, base) do
+      nil ->
+        lex_decimal(code, acc)
+
+      size ->
+        digits_len = size - 2
+        <<_::binary-size(2), digits::binary-size(^digits_len), rest::binary>> = code
+        value = digits |> strip_underscores() |> String.to_integer(base)
+        lex_code(rest, [{:int, Integer.to_string(value)} | acc])
+    end
   end
+
+  defp lex_code(<<c, _::binary>> = code, acc) when c in ?0..?9,
+    do: lex_decimal(code, acc)
 
   defp lex_code(<<"::", rest::binary>>, acc), do: lex_code(rest, ["::" | acc])
 
@@ -447,6 +487,71 @@ defmodule Lotus.Preflight.Columns do
 
   defp lex_code(<<c, rest::binary>>, acc), do: lex_code(rest, [<<c>> | acc])
   defp lex_code(<<>>, acc), do: acc
+
+  defp lex_decimal(code, acc) do
+    {size, int?} = number_size(code, digits_size(code, 1))
+    <<number::binary-size(^size), rest::binary>> = code
+    lex_code(rest, [if(int?, do: {:int, strip_underscores(number)}, else: :lit) | acc])
+  end
+
+  defp radix(?x), do: 16
+  defp radix(?X), do: 16
+  defp radix(?o), do: 8
+  defp radix(?O), do: 8
+  defp radix(?b), do: 2
+  defp radix(?B), do: 2
+
+  defp radix_digits_size(code, n, base) do
+    case code do
+      <<_::binary-size(^n), c, _::binary>> ->
+        cond do
+          radix_digit?(c, base) -> radix_digits_rest(code, n + 1, base)
+          c == ?_ -> radix_after_underscore(code, n + 1, base)
+          true -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp radix_after_underscore(code, n, base) do
+    case code do
+      <<_::binary-size(^n), c, _::binary>> ->
+        if radix_digit?(c, base), do: radix_digits_rest(code, n + 1, base), else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  defp radix_digits_rest(code, n, base) do
+    case code do
+      <<_::binary-size(^n), c, _::binary>> ->
+        cond do
+          radix_digit?(c, base) -> radix_digits_rest(code, n + 1, base)
+          c == ?_ -> radix_digits_rest_underscore(code, n, base)
+          true -> n
+        end
+
+      _ ->
+        n
+    end
+  end
+
+  defp radix_digits_rest_underscore(code, n, base) do
+    case code do
+      <<_::binary-size(^n), ?_, c, _::binary>> ->
+        if radix_digit?(c, base), do: radix_digits_rest(code, n + 2, base), else: n
+
+      _ ->
+        n
+    end
+  end
+
+  defp radix_digit?(c, 16), do: c in ?0..?9 or c in ?a..?f or c in ?A..?F
+  defp radix_digit?(c, 8), do: c in ?0..?7
+  defp radix_digit?(c, 2), do: c in ?0..?1
 
   # The size of the word at the head of `code`, whether it has an ASCII
   # capital, and whether it is all ASCII.
@@ -468,9 +573,21 @@ defmodule Lotus.Preflight.Columns do
 
   defp digits_size(code, n) do
     case code do
-      <<_::binary-size(^n), c, _::binary>> when c in ?0..?9 -> digits_size(code, n + 1)
-      _ -> n
+      <<_::binary-size(^n), c, _::binary>> when c in ?0..?9 ->
+        digits_size(code, n + 1)
+
+      <<_::binary-size(^n), ?_, c, _::binary>> when c in ?0..?9 ->
+        digits_size(code, n + 2)
+
+      _ ->
+        n
     end
+  end
+
+  defp strip_underscores(number) do
+    if :binary.match(number, "_") == :nomatch,
+      do: number,
+      else: :binary.replace(number, "_", "", [:global])
   end
 
   # Digits, then perhaps `.digits`, then perhaps an exponent: `1`, `1.5`,
@@ -591,13 +708,13 @@ defmodule Lotus.Preflight.Columns do
   # when it is a whole sort or grouping item, or nil.
   defp annotate(lexemes) do
     notes = %{relations: %{}, ctes: %{}, outputs: %{}, set_op?: false, alias_list?: false}
-    top = {:none, true, 0, false, nil}
+    top = {:none, true, 0, false, nil, 0}
     {out, notes} = annotate(lexemes, :bof, :bof, [top], 0, nil, [], notes)
     Map.put(notes, :out, out)
   end
 
   defp annotate([lexeme | rest], prev, prev2, [frame | _] = frames, levels, scalar, acc, notes) do
-    {clause, reaches?, level, _scalar?, position} = frame
+    {clause, reaches?, level, _scalar?, position, _brackets} = frame
     next = next_of(rest)
 
     notes =
@@ -608,7 +725,7 @@ defmodule Lotus.Preflight.Columns do
     entry = {entry_lexeme(lexeme, clause, prev, next, level, position), reaches?, clause, level}
     scalar = scalar_after(scalar, lexeme, clause)
 
-    case step(lexeme, frames, levels, clause, prev, prev2) do
+    case step(lexeme, frames, levels, clause, prev, prev2, rest) do
       {frames, levels} ->
         annotate(rest, lexeme, prev, frames, levels, scalar, [entry | acc], notes)
 
@@ -650,8 +767,13 @@ defmodule Lotus.Preflight.Columns do
     }
   end
 
-  defp note(notes, _scalar, {:kw, op}, _prev, _prev2, _next, _clause) when op in @set_ops,
-    do: %{notes | set_op?: true}
+  defp note(notes, _scalar, {:kw, "minus"}, prev, _prev2, next, _clause)
+       when prev != {:kw, "as"} and next in @set_op_starts,
+       do: %{notes | set_op?: true}
+
+  defp note(notes, _scalar, {:kw, op}, prev, _prev2, _next, _clause)
+       when op in @set_ops and op != "minus" and prev != {:kw, "as"},
+       do: %{notes | set_op?: true}
 
   defp note(notes, _scalar, _lexeme, _prev, _prev2, _next, _clause), do: notes
 
@@ -695,27 +817,79 @@ defmodule Lotus.Preflight.Columns do
 
   defp operator?(next), do: is_binary(next) and next not in [",", ")", ";"]
 
-  defp step("(", [frame | _] = frames, levels, clause, prev, prev2) do
-    {_clause, reaches?, level, _scalar?, position} = frame
+  defp step("(", [frame | _] = frames, levels, clause, prev, prev2, rest) do
+    {_clause, reaches?, level, _scalar?, position, _brackets} = frame
     levels = levels + 1
     scalar? = clause == :from and scalar_function?(prev)
     position = paren_position(clause, prev, prev2, level, position)
-    {[{:none, reaches? and clause in [:from, :with], levels, scalar?, position} | frames], levels}
+
+    child_clause =
+      if clause == :from and prev in @table_starts and from_join_paren?(rest),
+        do: :from,
+        else: :none
+
+    child = {child_clause, reaches? and clause in [:from, :with], levels, scalar?, position, 0}
+    {[child | frames], levels}
   end
 
-  defp step(")", [_top] = frames, levels, _clause, _prev, _prev2), do: {frames, levels}
+  defp step(")", [_top] = frames, levels, _clause, _prev, _prev2, _rest), do: {frames, levels}
 
-  defp step(")", [{_, _, _, scalar?, _} | frames], levels, _clause, _prev, _prev2),
+  defp step(")", [{_, _, _, scalar?, _, _} | frames], levels, _clause, _prev, _prev2, _rest),
     do: {frames, levels, if(scalar?, do: :call)}
 
-  defp step({:kw, kw}, [frame | parents] = frames, levels, clause, _prev, _prev2) do
+  defp step("[", [frame | parents], levels, _clause, _prev, _prev2, _rest),
+    do: {[put_elem(frame, 5, elem(frame, 5) + 1) | parents], levels}
+
+  defp step("]", [frame | parents], levels, _clause, _prev, _prev2, _rest),
+    do: {[put_elem(frame, 5, max(elem(frame, 5) - 1, 0)) | parents], levels}
+
+  defp step(",", [frame | parents] = frames, levels, :join_cond, _prev, _prev2, _rest) do
+    if elem(frame, 5) == 0,
+      do: {[put_elem(frame, 0, :from) | parents], levels},
+      else: {frames, levels}
+  end
+
+  # A keyword after AS is an alias (`1 AS from`, `1 AS where`), and `FROM`
+  # after `DISTINCT` is `IS [NOT] DISTINCT FROM`.
+  defp step({:kw, _kw}, frames, levels, _clause, {:kw, "as"}, _prev2, _rest),
+    do: {frames, levels}
+
+  defp step({:kw, "from"}, frames, levels, :select, {:kw, "distinct"}, {:name, _, word}, _rest)
+       when word in ["is", "not"],
+       do: {frames, levels}
+
+  defp step({:kw, "minus"}, [frame | parents] = frames, levels, _clause, _prev, _prev2, rest) do
+    if next_of(rest) in @set_op_starts,
+      do: {[put_elem(frame, 0, :none) | parents], levels},
+      else: {frames, levels}
+  end
+
+  defp step({:kw, kw}, [frame | parents] = frames, levels, clause, _prev, _prev2, _rest) do
     case keyword_clause(kw, clause) do
       ^clause -> {frames, levels}
       clause -> {[put_elem(frame, 0, clause) | parents], levels}
     end
   end
 
-  defp step(_lexeme, frames, levels, _clause, _prev, _prev2), do: {frames, levels}
+  defp step(_lexeme, frames, levels, _clause, _prev, _prev2, _rest), do: {frames, levels}
+
+  # Whether a `(` opened at a table position in FROM holds a parenthesized
+  # join (such as `FROM (users u CROSS JOIN posts p)` or `FROM ((SELECT 1) t
+  # JOIN users u ON true)`) rather than a derived table (`FROM (SELECT ...)`).
+  defp from_join_paren?([{:kw, kw} | _]) when kw in ~w(select with table values), do: false
+
+  defp from_join_paren?(["(" | rest]) do
+    from_join_paren?(rest) or
+      case after_group(rest) do
+        [{:kw, kw} | _] when kw in ~w(as join inner left right full cross natural) -> true
+        [{:name, _, _} | _] -> true
+        _ -> false
+      end
+  end
+
+  defp from_join_paren?([{:name, _, _} | _]), do: true
+  defp from_join_paren?([{:kw, kw} | _]) when kw in ~w(only lateral), do: true
+  defp from_join_paren?(_), do: false
 
   defp keyword_clause("select", _clause), do: :select
   defp keyword_clause("with", clause) when clause in [:none, :table, :table_order], do: :with
@@ -724,7 +898,7 @@ defmodule Lotus.Preflight.Columns do
   # `TABLE t` reads as `SELECT * FROM t ...`, so its ORDER BY sorts by the
   # table's columns, by position too. Otherwise :table and :table_order are
   # :none.
-  defp keyword_clause("table", :none), do: :table
+  defp keyword_clause("table", clause) when clause in [:none, :with], do: :table
   defp keyword_clause("order", :table), do: :table_order
 
   defp keyword_clause(kw, :table_order) when kw in @clause_ends or kw == "group",
@@ -734,6 +908,10 @@ defmodule Lotus.Preflight.Columns do
   defp keyword_clause(kw, :from) when kw in ["on", "using"], do: :join_cond
   defp keyword_clause("order", clause) when clause in @query_clauses, do: :order
   defp keyword_clause("group", clause) when clause in @query_clauses, do: :group
+
+  defp keyword_clause(kw, clause) when kw in @post_from_clauses do
+    if clause in @after_from_clauses, do: :other, else: clause
+  end
 
   defp keyword_clause(kw, clause) when kw in @clause_ends and clause in @query_clauses,
     do: :other
@@ -764,7 +942,7 @@ defmodule Lotus.Preflight.Columns do
   # Verification: one pass over the annotated lexemes
   # ---------------------------------------------------------------------------
 
-  defp verify(%{alias_list?: true}, _matcher, _rels) do
+  defp verify(%{alias_list?: true}, _matcher, _rels, _profile) do
     {:error,
      "Query renames the columns of a table with protected columns through a column " <>
        "alias list, which Lotus can't check against column policies. Alias columns in " <>
@@ -774,7 +952,7 @@ defmodule Lotus.Preflight.Columns do
   # `context` holds what the whole statement tells; `cache` what is worked
   # out from it only when needed: whether a name is protected, the sources
   # FROM binds, the select lists, the outcome of a position.
-  defp verify(%{out: out} = notes, matcher, rels) do
+  defp verify(%{out: out} = notes, matcher, rels, profile) do
     context = %{
       matcher: matcher,
       names: column_names(matcher),
@@ -783,7 +961,8 @@ defmodule Lotus.Preflight.Columns do
       relations: notes.relations,
       outputs: notes.outputs,
       ctes: notes.ctes,
-      set_op?: notes.set_op?
+      set_op?: notes.set_op?,
+      attribute_calls?: profile.attribute_calls?
     }
 
     with {:ok, cache} <- walk(out, :bof, :bof, {:bof, []}, {:bof, []}, context, %{}),
@@ -822,16 +1001,17 @@ defmodule Lotus.Preflight.Columns do
   end
 
   # `count(*)` reads no column; `*` and `t.*` as select items keep the names,
-  # except across a set operation; `*` between operands multiplies them.
-  defp check_entry({"*", _, clause, _}, prev, prev2, {before, _qualifier}, rest, ctx, cache) do
+  # except across a set operation or in a subquery whose columns don't reach
+  # the result; `*` between operands multiplies them.
+  defp check_entry({"*", reaches?, clause, _}, prev, prev2, {before, qualifier}, rest, ctx, cache) do
     next = next_lexeme(rest)
 
     cond do
       prev == "(" and next == ")" ->
         {:ok, cache}
 
-      clause == :select and before in @select_starts and next in [")" | @item_ends] ->
-        star_ok(ctx, cache)
+      clause == :select and before in [")" | @select_starts] and next in [")" | @item_ends] ->
+        star_ok(reaches?, qualifier, ctx, cache)
 
       prev == "." ->
         whole_row_error(qualifier(prev2))
@@ -846,8 +1026,17 @@ defmodule Lotus.Preflight.Columns do
        do: check_position(n, level, ctx, cache)
 
   # `TABLE t` is `SELECT * FROM t`.
-  defp check_entry({{:kw, "table"}, _, :none, _}, _prev, _prev2, _chain, _rest, ctx, cache),
-    do: star_ok(ctx, cache)
+  defp check_entry(
+         {{:kw, "table"}, reaches?, clause, _},
+         _prev,
+         _prev2,
+         _chain,
+         _rest,
+         ctx,
+         cache
+       )
+       when clause in [:none, :with],
+       do: star_ok(reaches?, [], ctx, cache)
 
   defp check_entry({{:kw, "natural"}, _, _, _}, _prev, _prev2, _chain, _rest, _ctx, _cache),
     do: natural_join_error()
@@ -861,26 +1050,43 @@ defmodule Lotus.Preflight.Columns do
   defp check_entry(_entry, _prev, _prev2, _chain, _rest, _ctx, cache), do: {:ok, cache}
 
   # A protected column may stand only as a whole select item whose names
-  # reach the result; any other name may be a whole row.
+  # reach the result; any other name may be a whole row. PostgreSQL row
+  # attribute calls (`u.to_json`) are refused even if a column pattern
+  # matches the attribute name.
   defp check_name(raw, down, {_, reaches?, clause, level}, prev, chain, rest, ctx, cache) do
-    {before, qualifier} = chain
+    if row_attribute?(down, prev, rest, ctx) do
+      row_attribute_error(raw)
+    else
+      {before, qualifier} = chain
 
-    case protected?(raw, down, qualifier, ctx, cache) do
-      {true, cache} ->
-        if reaches? and clause == :select and not ctx.set_op? and before in @select_starts and
-             bare_end?(rest, down),
-           do: {:ok, cache},
-           else: protected_error(raw)
+      case protected?(raw, down, qualifier, ctx, cache) do
+        {true, cache} ->
+          if bare_select_item?(reaches?, clause, before, rest, down, ctx),
+            do: {:ok, cache},
+            else: protected_error(raw)
 
-      {false, cache} ->
-        if whole_row?(down, clause, level, prev, rest, ctx),
-          do: whole_row_error(raw),
-          else: {:ok, cache}
+        {false, cache} ->
+          if whole_row?(down, clause, level, prev, rest, ctx),
+            do: whole_row_error(raw),
+            else: {:ok, cache}
+      end
     end
   end
 
-  defp star_ok(%{set_op?: true}, _cache), do: set_op_error()
-  defp star_ok(_ctx, cache), do: {:ok, cache}
+  defp bare_select_item?(reaches?, clause, before, rest, down, ctx) do
+    reaches? and clause == :select and not ctx.set_op? and before in @select_starts and
+      bare_end?(rest, down)
+  end
+
+  defp star_ok(_reaches?, _qualifier, %{set_op?: true}, _cache), do: set_op_error()
+
+  defp star_ok(false, qualifier, ctx, cache) do
+    if qualifier != [] and safe_star?(qualifier, ctx, cache),
+      do: {:ok, cache},
+      else: subquery_star_error()
+  end
+
+  defp star_ok(true, _qualifier, _ctx, cache), do: {:ok, cache}
 
   # An output alias or a CTE name names something; it reads nothing.
   defp definition?({:kw, "as"}, _clause), do: true
@@ -901,6 +1107,15 @@ defmodule Lotus.Preflight.Columns do
 
     clause != :from and Map.has_key?(ctx.relations, down) and prev != "." and
       next not in [".", "("] and not sorts_by_output?(down, clause, level, prev, next, ctx)
+  end
+
+  # `u.to_json`, `(expression).to_json`: a call on the row before the dot.
+  # Before a "(" the dot follows a function's schema. Whether the row has a
+  # column of that name, which would be read instead, can't be told from the
+  # tokens, so it is refused wherever it stands.
+  defp row_attribute?(down, prev, rest, ctx) do
+    ctx.attribute_calls? and prev == "." and down in @row_attributes and
+      next_lexeme(rest) != "("
   end
 
   # A whole ORDER BY item that names an output column of its own query sorts
@@ -1371,6 +1586,13 @@ defmodule Lotus.Preflight.Columns do
        "apply their column policies. Select the columns instead."}
   end
 
+  defp row_attribute_error(name) do
+    {:error,
+     "Query reads .#{name}, which on this source can be a call of #{name}() on a whole row of " <>
+       "a table with protected columns, so Lotus can't apply their column policies. If " <>
+       "#{name} is a column, give it another name with AS or write it without its qualifier."}
+  end
+
   defp natural_join_error do
     {:error,
      "Query joins with NATURAL over a table with protected columns, which compares " <>
@@ -1382,6 +1604,13 @@ defmodule Lotus.Preflight.Columns do
     {:error,
      "Query combines * with UNION, INTERSECT or EXCEPT over a table with protected " <>
        "columns, which renames them after the first branch. Select the columns by name."}
+  end
+
+  defp subquery_star_error do
+    {:error,
+     "Query uses * inside a subquery whose columns don't reach the result over a table " <>
+       "with protected columns, so Lotus can't apply their column policies. Select the " <>
+       "columns by name."}
   end
 
   defp protected_position(name) do
