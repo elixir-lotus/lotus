@@ -324,8 +324,8 @@ defmodule Lotus.Preflight.ColumnsPropertyTest do
   defp agree?(sql, old, {:error, "Query combines * with UNION" <> _} = new),
     do: old == new or sql =~ ~r/table|\)/i
 
-  defp agree?(sql, :ok, {:error, "Query reads whole rows of " <> _}),
-    do: sql =~ ~r/\b(on|using|as|distinct|having|qualify|minus)\b|\(/i
+  defp agree?(sql, old, {:error, "Query reads whole rows of " <> _} = new),
+    do: old == new or sql =~ ~r/\b(on|using|as|distinct|having|qualify|minus)\b|\(/i
 
   # Before, a keyword after AS (e.g. `AS WITH`) changed the clause, and
   # `TABLE` after `WITH` stayed in `:with` instead of transitioning to `:table`.
@@ -341,9 +341,13 @@ defmodule Lotus.Preflight.ColumnsPropertyTest do
     do: sql =~ ~r/\bminus\b/i
 
   # Before, `t.*` after `)` (e.g. `DISTINCT ON (id) u.*`) wasn't seen as a
-  # select item and fell through to the whole-row error.
+  # select item and fell through to the whole-row error, and `AS <keyword>`
+  # (e.g. `AS WITH`) changed clauses and registered spurious relations.
   defp agree?(sql, {:error, "Query reads whole rows of " <> _}, :ok),
-    do: sql =~ ~r/\)\s*\w+\.\*/i
+    do:
+      sql =~ ~r/\)\s*\w+\.\*/i or
+        sql =~
+          ~r/\bas\s+(with|from|select|where|having|qualify|order|group|union|intersect|except|minus)\b/i
 
   defp agree?(_sql, old, new), do: old == new
 
