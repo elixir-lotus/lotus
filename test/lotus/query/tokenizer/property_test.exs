@@ -106,27 +106,35 @@ defmodule Lotus.Query.Tokenizer.Reference do
         block_comment(text, b, p, st)
 
       quote = Enum.find(p.string_quotes, &starts?(b, i, &1)) ->
-        continued? = quote == "'" and i == st.continued_at
-        escapes? = continued? or escapes?(b, p, i, st.start, quote)
-        stop = quoted_end(b, i + 1, :binary.first(quote), escapes?)
-
-        next =
-          if p.escape_string_prefix? and quote == "'" and escapes?, do: continuation(text, stop)
-
-        region(text, %{st | continued_at: next}, :string, i, stop)
+        string_region(text, b, p, st, quote)
 
       quote = Enum.find(p.identifier_quotes -- ["["], &starts?(b, i, &1)) ->
         region(text, st, :identifier, i, quoted_end(b, i + 1, :binary.first(quote), false))
 
       tag_end = dollar_tag_end(b, p, i, st.start) ->
-        delimiter = binary_part(text, i, tag_end - i)
-        found = find(b, tag_end, fn j -> starts?(b, j, delimiter) end)
-        stop = if found, do: found + byte_size(delimiter), else: tuple_size(b)
-        region(text, st, :string, i, stop)
+        dollar_region(text, b, st, tag_end)
 
       true ->
         %{st | i: i + 1}
     end
+  end
+
+  defp string_region(text, b, p, %{i: i} = st, quote) do
+    continued? = quote == "'" and i == st.continued_at
+    escapes? = continued? or escapes?(b, p, i, st.start, quote)
+    stop = quoted_end(b, i + 1, :binary.first(quote), escapes?)
+
+    next =
+      if p.escape_string_prefix? and quote == "'" and escapes?, do: continuation(text, stop)
+
+    region(text, %{st | continued_at: next}, :string, i, stop)
+  end
+
+  defp dollar_region(text, b, %{i: i} = st, tag_end) do
+    delimiter = binary_part(text, i, tag_end - i)
+    found = find(b, tag_end, fn j -> starts?(b, j, delimiter) end)
+    stop = if found, do: found + byte_size(delimiter), else: tuple_size(b)
+    region(text, st, :string, i, stop)
   end
 
   defp brackets?(p), do: p.bracket_identifiers? or "[" in p.identifier_quotes
